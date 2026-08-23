@@ -217,6 +217,70 @@ def load_config_full() -> Optional[dict]:
     return _request('GET', 'pc_widget/config')
 
 
+def corrections_supported() -> bool:
+    """
+    True when the phone app understands session_edit / session_delete
+    correction events. The phone declares its supported event kinds in
+    the config it pushes ("event_kinds": [...]); until the app is
+    updated the field is absent and corrections must NOT be queued — an
+    older phone would misread them as taps and double-count.
+    """
+    root = load_config_full()
+    if not isinstance(root, dict):
+        return False
+    kinds = root.get('event_kinds')
+    return (isinstance(kinds, list)
+            and 'session_edit' in [k for k in kinds if isinstance(k, str)])
+
+
+def append_correction_event(
+    habit: str,
+    action: str,
+    orig: dict,
+    start: Optional[datetime] = None,
+    end: Optional[datetime] = None,
+    minutes: int = 0,
+) -> Optional[str]:
+    """
+    Queues a correction for an event the phone already applied.
+
+      action 'session_delete'  → undo `orig` entirely
+      action 'session_edit'    → undo `orig`, then apply the corrected
+                                 start/end/minutes carried here
+
+    `orig` is the entry as it was originally sent (date/start/end/
+    minutes/kind) — everything the phone needs to invert exactly what it
+    did. `ref_id` ties the correction to the original bridge event id.
+    Returns the correction's id, or None on failure.
+    """
+    if action not in ('session_edit', 'session_delete'):
+        return None
+    now = datetime.now()
+    start = start or now
+    end = end or start
+    payload = {
+        'habit': habit,
+        'kind': action,
+        'date': start.strftime('%Y-%m-%d'),
+        'start': start.strftime('%H:%M:%S'),
+        'end': end.strftime('%H:%M:%S'),
+        'minutes': max(0, int(minutes or 0)),
+        'ref_id': str(orig.get('id') or ''),
+        'orig': {
+            'date': str(orig.get('date') or ''),
+            'start': str(orig.get('start') or ''),
+            'end': str(orig.get('end') or ''),
+            'minutes': max(0, int(orig.get('minutes') or 0)),
+            'kind': str(orig.get('kind') or 'tap'),
+        },
+    }
+    root = _request('POST', 'pc_widget/event', payload)
+    if root is None:
+        return None
+    event_id = root.get('id')
+    return event_id if isinstance(event_id, str) and event_id else None
+
+
 def append_toggle_event(habit: str, enabled: bool) -> Optional[str]:
     """
     Queues a PC→phone habit-toggle request on the bridge (the settings

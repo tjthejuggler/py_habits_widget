@@ -479,3 +479,58 @@ How it works on this KDE/Wayland machine (`auto_detect.py`):
   right-click "Stop and edit" menu entry. Wired through a
   `stop_and_edit` stub on the bubble that the app host replaces,
   like the other menu hooks.
+
+## PC Bubble Widget — Today's History + Title-Rule Triggers
+
+- **Today's history editor** *(2026-08-23)*: the bubble's right-click
+  menu gains "Today's history…" — every event the widget queued to the
+  phone today, newest first. The bridge prunes events once the phone
+  acks them, so `pc_widget_history.py` appends every queued event to a
+  local log (`~/.config/pc_bubble_widget/history.json`, 14-day prune)
+  at stop time; entries whose bridge write failed are flagged
+  `[not sent]`. Each entry is editable (`pc_history_dialog.py`) with a
+  linked start / end / duration editor: moving the start slides the
+  end (duration preserved), changing the end recomputes the duration,
+  and changing the duration moves the end. Edits and deletes update
+  the local log AND queue a correction event on the bridge:
+  - `session_delete` — undo the original entirely
+  - `session_edit` — undo the original, then apply the corrected
+    start/end/minutes (two atomic writes, so an edit that moves a
+    session across midnight undoes on the old date and applies on the
+    new one)
+
+  Corrections carry `ref_id` (the original bridge event id) plus the
+  full `orig` payload. The bridge whitelists the new kinds and passes
+  both through; the phone's `PcEventQueueProcessor.applyCorrection`
+  undoes the original via a new signed, clamp-at-zero
+  `HabitsRepository.adjustHabitSlotsForDate` (sessions always undo;
+  max-one-capped taps only undo when the timestamp proves they were
+  actually applied), removes the original timestamp, then re-applies
+  the corrected session. **Capability gate**: the phone advertises
+  `event_kinds` in the widget config it pushes; until the updated app
+  pushes it, the widget keeps edits local-only (an old phone would
+  misread corrections as taps and double-count). Conditional-link
+  feeds are not retro-adjusted.
+- **Title-rule triggers** *(2026-08-23)*: auto-detect mappings grow
+  from a bare window class to a full `MappingRule` — class plus
+  optional `title_matches` ("only when the caption contains…") and
+  `title_exceptions` ("except when it contains…"), case-insensitive
+  substrings. This lets ONE application drive different habits: the
+  writing VSCode project (matched by its window title) can be the sole
+  trigger for a Writing habit while being an explicit exception on the
+  Programming habit's `code` rule. The KWin watch script is now v2
+  (`captionChanged` hook) and the X11 backend polls
+  `xdotool getwindowname`, so title switches re-evaluate rules live;
+  leaving a rule (caption included) re-arms the auto-start. The square
+  menu's new "Edit trigger (titles, exceptions)…"
+  (`pc_auto_detect_dialog.py`) edits the class, both pattern lists
+  (double-click a pattern to trim a full title down to the project
+  name), picks any open window individually (class + caption, with
+  "use its title as an only-when / except-when pattern" modes), and
+  tests the rule against the currently active window. The config
+  format is backward-compatible: legacy `"habit": "class"` strings
+  load as class-only rules.
+- Smoke tests: new section **[1b]** (history log ordering, failed
+  writes, the `event_kinds` gate, edit/delete orig payloads,
+  correction queueing) and six new checks in **[8]** (except-when /
+  only-when matching, legacy + dict persistence round-trip).

@@ -67,6 +67,10 @@ class FakeBridge(BaseHTTPRequestHandler):
             return self._send(200, {'status': 'ok'})
         if self.path == '/api/v1/pc_widget/event':
             event_id = 'pc-{}-fake01'.format(int(time.time() * 1000))
+            kind = payload.get('kind')
+            payload['kind'] = kind if kind in (
+                'session', 'tap', 'toggle_pc_widget_habit',
+                'session_edit', 'session_delete') else 'tap'
             payload['id'] = event_id
             STATE['events'].append(payload)
             return self._send(200, {'status': 'queued', 'id': event_id})
@@ -170,6 +174,58 @@ def main() -> int:
     result = post_acks_like_phone([event_id])
     check('phone ack prunes server queue',
           result.get('remaining') == 0 and sync.pending_events() == [])
+
+    # ── history log + correction events ─────────────────────────────────
+    print('[1b] history log + corrections')
+    import pc_widget_history as history
+    history.HISTORY_FILE = os.path.join(
+        tempfile.gettempdir(), 'pc_widget_smoke_history.json')
+    if os.path.exists(history.HISTORY_FILE):
+        os.remove(history.HISTORY_FILE)
+
+    history.record_event('Meditation', 'session', start, datetime.now(),
+                         25, event_id='pc-test-0001')
+    history.record_event('Reading', 'tap', datetime.now(), datetime.now(),
+                         0, event_id='pc-test-0002')
+    entries = history.today_entries()
+    check('history: newest first',
+          [e['id'] for e in entries][:2] == ['pc-test-0002', 'pc-test-0001'])
+    check('history: failed bridge write flagged',
+          history.record_event('Reading', 'tap', datetime.now(),
+                               datetime.now(), 0).startswith('local-'))
+
+    check('corrections gated until the phone advertises event_kinds',
+          not sync.corrections_supported())
+    STATE['config']['event_kinds'] = ['session', 'tap',
+                                      'session_edit', 'session_delete']
+    check('corrections supported once advertised',
+          sync.corrections_supported())
+
+    prev = history.update_entry('pc-test-0001', start, datetime.now(), 30)
+    check('history edit returns the orig payload',
+          prev is not None and prev['minutes'] == 25
+          and prev['kind'] == 'session')
+    check('session_edit queued',
+          bool(sync.append_correction_event(
+              'Meditation', 'session_edit', prev, start=start,
+              end=datetime.now(), minutes=30)))
+    corr = [e for e in sync.pending_events()
+            if e.get('kind') == 'session_edit']
+    check('correction carries ref_id + orig',
+          corr and corr[0]['ref_id'] == 'pc-test-0001'
+          and corr[0]['orig']['minutes'] == 25)
+
+    gone = history.remove_entry('pc-test-0002')
+    check('history delete returns the removed entry',
+          gone is not None and gone['id'] == 'pc-test-0002')
+    check('session_delete queued',
+          bool(sync.append_correction_event('Reading', 'session_delete',
+                                            gone)))
+    check('unknown correction action refused',
+          sync.append_correction_event('Reading', 'explode', gone) is None)
+
+    post_acks_like_phone([e['id'] for e in sync.pending_events()])
+    del STATE['config']['event_kinds']
 
     # ── widget layer (offscreen Qt) ─────────────────────────────────────
     print('[2] offscreen widget')
@@ -707,7 +763,7 @@ def main() -> int:
     print('[8] auto-detect start rule')
     import struct as _struct
     from auto_detect import (AutoDetectController, _FocusTracker,
-                             _buffer_has_press)
+                             _buffer_has_press, MappingRule)
 
     class FakeBackend:
         def __init__(self):
@@ -732,7 +788,7 @@ def main() -> int:
         on_info=lambda msg: None,
         habits_provider=lambda: {'Meditation'},
     )
-    ctrl._mappings = {'Meditation': 'code'}
+    ctrl._mappings = {'Meditation': MappingRule('code')}
     ctrl._idle_seconds = 15      # don't let the real config skew the test
     ctrl._backend = FakeBackend()
     ctrl._input = FakeInput()
@@ -774,6 +830,92 @@ def main() -> int:
     ctrl._tick()
     check('no input devices: focus alone starts (degraded mode)',
           'Meditation' in running)
+
+    # title rules: one app (class), different projects (captions) —
+    # the writing VSCode project vs every other code window
+    ctrl._input.available = True
+    ctrl._input.last_activity = time.monotonic()
+    ctrl._mappings = {'Meditation': MappingRule('code',
+                                                title_exceptions=['novel'])}
+    ctrl._backend.active_caption = 'chapter3.md — novel — VSCode'
+    ctrl._backend.focus.update('code', False,
+                               'chapter3.md — novel — VSCode')
+    ctrl._tick()
+    check('except-when title blocks the trigger (writing project)',
+          'Meditation' not in running)
+    ctrl._backend.active_caption = 'main.py — VSCode'
+    ctrl._backend.focus.update('code', False, 'main.py — VSCode')
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._tick()
+    check('same class without the exception still triggers',
+          'Meditation' in running)
+    running.discard('Meditation')
+
+    # only-when: the writing project is the SOLE trigger
+    ctrl._mappings = {'Meditation': MappingRule('code',
+                                                title_matches=['novel'])}
+    ctrl._backend.active_caption = 'main.py — VSCode'
+    ctrl._backend.focus.update('code', False, 'main.py — VSCode')
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._tick()
+    check('only-when: other titles of the same class do not trigger',
+          'Meditation' not in running)
+    ctrl._backend.active_caption = 'chapter3.md — novel — VSCode'
+    ctrl._backend.focus.update('code', False,
+                               'chapter3.md — novel — VSCode')
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._tick()
+    check('only-when: the named project alone triggers',
+          'Meditation' in running)
+    running.discard('Meditation')
+
+    # persistence: legacy plain-string and rule-dict forms both load
+    legacy = MappingRule.from_json('code')
+    check('legacy string mapping still loads',
+          legacy.window_class == 'code' and not legacy.title_matches)
+    round_trip = MappingRule.from_json(
+        {'class': 'code', 'title_matches': ['novel'],
+         'title_exceptions': ['scratch']})
+    check('rule dict round-trips through json',
+          round_trip.to_json() == {'class': 'code',
+                                   'title_matches': ['novel'],
+                                   'title_exceptions': ['scratch']})
+
+    # dialog-construction regression guard: a NameError/AttributeError
+    # inside either dialog's __init__ once crashed the whole widget
+    print('[8b] trigger/history dialogs construct cleanly')
+    from pc_auto_detect_dialog import PcAutoDetectDialog as _RuleDlg
+
+    class _StubCtrl:
+        def mapping_for(self, h):
+            return MappingRule('code')
+
+        def active_window(self):
+            return ('code', 'x')
+
+        def request_raw_windows(self, cb):
+            cb([])
+
+        def set_rule(self, h, r):
+            pass
+
+        def clear_mapping(self, h):
+            pass
+
+    rule_dlg = _RuleDlg(_StubCtrl(), 'Meditation')
+    check('rule editor constructs with existing rule',
+          rule_dlg.class_edit.text() == 'code')
+    rule_dlg._test_rule()
+    rule_dlg._save()
+    rule_dlg.deleteLater()
+
+    import pc_history_dialog as pcd
+    hist_dlg = pcd.PcHistoryDialog()
+    check('history dialog constructs', hist_dlg.list.count() >= 0)
+    hist_dlg.deleteLater()
 
     # evdev parsing: only key/button DOWN counts, movement never does
     press_rec = _struct.pack('<QQHHi', 0, 0, 0x01, 30, 1)   # KEY_A down

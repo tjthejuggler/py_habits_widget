@@ -74,9 +74,12 @@ NOISE_CLASSES = {
 OWN_CAPTION_PREFIX = 'Tail PC Widget'   # our bubble/flash/tip windows
 
 # KWin watcher script: pushes the active window (class, caption,
-# minimized) whenever activation/minimize state changes. Bump _V in the
-# filename to force KWin to reload changed script content.
-WATCH_V = 1
+# minimized) whenever activation/minimize state changes — and since v2,
+# whenever a window's CAPTION changes too: title rules (only-when /
+# except-when patterns) must re-evaluate when the same window renames
+# itself, e.g. an editor whose title carries the open project's name.
+# Bump _V in the filename to force KWin to reload changed script content.
+WATCH_V = 2
 WATCH_SCRIPT_NAME = 'pyhabits_watch_v{}'.format(WATCH_V)
 WATCH_JS = '''
 function push(w) {
@@ -88,6 +91,7 @@ function hook(w) {
     if (!w) return;
     w.minimizedChanged.connect(function() { push(workspace.activeWindow); });
     w.activeChanged.connect(function() { push(workspace.activeWindow); });
+    w.captionChanged.connect(function() { push(workspace.activeWindow); });
 }
 workspace.windowActivated.connect(function(w) { push(w); });
 workspace.windowAdded.connect(hook);
@@ -327,6 +331,7 @@ class _KWinBackend(QObject):
     def __init__(self, controller):
         super().__init__(controller)
         self.active_class = None
+        self.active_caption = ''    # title rules match against this
         self.active_minimized = False
         self.focus = _FocusTracker()
         self._bus = QDBusConnection.sessionBus()
@@ -429,6 +434,7 @@ class _KWinBackend(QObject):
     def _on_active(self, cls, caption, minimized):
         self.focus.update(cls, bool(minimized), caption)
         self.active_class = cls or None
+        self.active_caption = caption or ''
         self.active_minimized = bool(minimized)
 
     # ── helpers ──────────────────────────────────────────────────────────
@@ -457,6 +463,7 @@ class _X11Backend(QObject):
     def __init__(self, controller):
         super().__init__(controller)
         self.active_class = None
+        self.active_caption = ''    # title rules match against this
         self.active_minimized = False
         self.focus = _FocusTracker()
         self._active_wid = None
@@ -494,6 +501,83 @@ class _X11Backend(QObject):
             self.focus.update(None, False, wid)   # any switch re-arms
         out = _run(['xdotool', 'getwindowclassname', wid])
         self.active_class = out.strip() or None if out is not None else None
+        name = _run(['xdotool', 'getwindowname', wid])
+        if name is not None:
+            self.active_caption = name.strip()
+
+
+# ── mapping rules ──────────────────────────────────────────────────────────
+
+class MappingRule:
+    """
+    One habit's auto-detect trigger. The window CLASS is the base match
+    (as before); optional title-substring refinements sharpen it so the
+    same app can drive different habits:
+
+      title_matches     ONLY windows whose caption contains one of these
+                        trigger the habit ("Writing" only for the one
+                        VSCode window whose title names the writing
+                        project)
+      title_exceptions  windows whose caption contains one of these
+                        never trigger it ("Programming" for every code
+                        window EXCEPT that writing project)
+
+    Patterns are case-insensitive substrings of the window caption —
+    simple, predictable, and exactly discriminating enough for "which
+    project is this editor window open on".
+    """
+
+    def __init__(self, window_class, title_matches=None, title_exceptions=None):
+        self.window_class = (window_class or '').strip()
+        self.title_matches = [str(p).strip() for p in (title_matches or [])
+                              if str(p).strip()]
+        self.title_exceptions = [str(p).strip() for p in (title_exceptions or [])
+                                 if str(p).strip()]
+
+    def matches(self, window_class, caption):
+        """True when the active window (class, caption) fires this rule."""
+        if not self.window_class:
+            return False
+        if (window_class or '').casefold() != self.window_class.casefold():
+            return False
+        cap = (caption or '').casefold()
+        if any(p.casefold() in cap for p in self.title_exceptions):
+            return False
+        if self.title_matches and not any(
+                p.casefold() in cap for p in self.title_matches):
+            return False
+        return True
+
+    def describe(self):
+        """Human summary for menus and flash labels."""
+        text = self.window_class or '(no window)'
+        if self.title_matches:
+            text += ' titled "{}"'.format('" or "'.join(self.title_matches))
+        if self.title_exceptions:
+            text += ' (except "{}")'.format(
+                '", "'.join(self.title_exceptions))
+        return text
+
+    def to_json(self):
+        data = {'class': self.window_class}
+        if self.title_matches:
+            data['title_matches'] = list(self.title_matches)
+        if self.title_exceptions:
+            data['title_exceptions'] = list(self.title_exceptions)
+        return data
+
+    @classmethod
+    def from_json(cls, raw):
+        """Reads both the legacy plain-string form and the rule dict."""
+        if isinstance(raw, str):
+            return cls(raw)
+        if isinstance(raw, dict):
+            return cls(raw.get('class') or raw.get('window_class') or '',
+                       raw.get('title_matches'), raw.get('title_exceptions'))
+        return cls('')
+
+    def __str__(self):
+        return self.describe()
 
 
 # ── controller: mappings, persistence, the start/stop state machine ───────
@@ -533,7 +617,7 @@ class AutoDetectController(QObject):
         self._on_stop = on_stop
         self._on_info = on_info
         self._habits = habits_provider or (lambda: set())
-        self._mappings = {}          # habit -> window class
+        self._mappings = {}          # habit -> MappingRule
         self._idle_seconds = IDLE_SECONDS_DEFAULT
         self._countdown_seconds = COUNTDOWN_SECONDS_DEFAULT
         self._auto_started = set()   # habits whose timer WE started
@@ -579,7 +663,20 @@ class AutoDetectController(QObject):
     # ── mappings / persistence ───────────────────────────────────────────
 
     def mapping_for(self, habit):
+        """The habit's MappingRule, or None when it has none."""
         return self._mappings.get(habit)
+
+    def mapping_class_for(self, habit):
+        """Just the mapped window class ('' when unmapped) — picker helper."""
+        rule = self._mappings.get(habit)
+        return rule.window_class if rule is not None else ''
+
+    def active_window(self):
+        """(class, caption) of the window currently active — rule tester."""
+        if self._backend is None:
+            return ('', '')
+        return ((self._backend.active_class or ''),
+                getattr(self._backend, 'active_caption', '') or '')
 
     def idle_seconds(self):
         """Idle threshold before a mapped habit's countdown starts."""
@@ -600,7 +697,13 @@ class AutoDetectController(QObject):
             self._save_config()
 
     def set_mapping(self, habit, window_class):
-        self._mappings[habit] = window_class
+        self.set_rule(habit, MappingRule(window_class))
+
+    def set_rule(self, habit, rule):
+        """Installs a full MappingRule (class + title refinements)."""
+        if not isinstance(rule, MappingRule) or not rule.window_class:
+            return
+        self._mappings[habit] = rule
         self._suppress.discard(habit)
         self._save_config()
 
@@ -614,8 +717,10 @@ class AutoDetectController(QObject):
         try:
             with open(CONFIG_FILE) as f:
                 data = json.load(f)
-            self._mappings = {str(h): str(c)
-                              for h, c in (data.get('mappings') or {}).items()}
+            self._mappings = {
+                str(h): MappingRule.from_json(raw)
+                for h, raw in (data.get('mappings') or {}).items()
+                if MappingRule.from_json(raw).window_class}
             idle = data.get('idle_seconds')
             if isinstance(idle, (int, float)) and idle > 0:
                 self._idle_seconds = int(idle)
@@ -631,7 +736,9 @@ class AutoDetectController(QObject):
             with open(CONFIG_FILE + '.tmp', 'w') as f:
                 json.dump({'idle_seconds': self._idle_seconds,
                            'countdown_seconds': self._countdown_seconds,
-                           'mappings': self._mappings}, f, indent=1)
+                           'mappings': {h: r.to_json()
+                                        for h, r in self._mappings.items()}},
+                      f, indent=1)
             os.replace(CONFIG_FILE + '.tmp', CONFIG_FILE)
         except OSError:
             pass
@@ -645,6 +752,21 @@ class AutoDetectController(QObject):
         """
         def with_rows(rows):
             callback(self._dedup(rows))
+        if self._backend is None:
+            callback([])
+        else:
+            self._backend.request_windows(with_rows)
+
+    def request_raw_windows(self, callback):
+        """
+        callback([(class, caption), ...]) — every open window INDIVIDUALLY
+        (noise filtered, not deduplicated): the rule editor's "pick this
+        very window" list, where the caption is what names the project.
+        """
+        def with_rows(rows):
+            callback([(c, t) for c, t in rows
+                      if c and c.casefold() not in NOISE_CLASSES
+                      and not t.startswith(OWN_CAPTION_PREFIX)])
         if self._backend is None:
             callback([])
         else:
@@ -695,10 +817,11 @@ class AutoDetectController(QObject):
             self._input.last_press > self._backend.focus.changed_at
             if self._input.available else True)
         known = self._habits()
+        caption = getattr(self._backend, 'active_caption', '') or ''
         for habit, mapped in list(self._mappings.items()):
             if habit not in known:
                 continue
-            focused = focused_ok and cls == mapped.casefold()
+            focused = focused_ok and mapped.matches(cls, caption)
             if not focused:
                 self._suppress.discard(habit)   # left the window: re-arm
             if habit in self._auto_started:
@@ -727,7 +850,7 @@ def open_window_picker(controller, habit_name, on_chosen, pos=None):
         head = menu.addAction('Auto-detect for {}'.format(habit_name))
         head.setEnabled(False)
         menu.addSeparator()
-        current = (controller.mapping_for(habit_name) or '').casefold()
+        current = controller.mapping_class_for(habit_name).casefold()
         if not windows:
             na = menu.addAction('(no windows could be listed)')
             na.setEnabled(False)

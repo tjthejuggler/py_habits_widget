@@ -50,6 +50,9 @@ from pc_widget_sync import (
 from pc_widget_stats import HabitStats, habit_style
 from auto_detect import AutoDetectController, open_window_picker
 from pc_settings_dialog import PcSettingsDialog
+from pc_history_dialog import PcHistoryDialog
+from pc_auto_detect_dialog import PcAutoDetectDialog
+import pc_widget_history as widget_history
 
 try:
     from habit_colors import get_habit_icon_path
@@ -920,6 +923,11 @@ class BubbleWidget(QWidget):
         kind = 'session' if minutes > 0 else 'tap'
         event_id = append_event(habit_name, kind=kind, start=begun,
                                 minutes=minutes, end=finish)
+        # local log for the right-click "Today's history" editor — the
+        # bridge prunes events once the phone acks them, so this file is
+        # the only place the day's full list lives
+        widget_history.record_event(habit_name, kind, begun, finish,
+                                    minutes, event_id=event_id)
         if event_id:
             self.pending_by_habit[habit_name] = \
                 self.pending_by_habit.get(habit_name, 0) + 1
@@ -1637,6 +1645,9 @@ class PcBubbleApp:
         act = menu.addAction('Hide bubble', self.toggle_bubble)
         act.setIcon(menu_icon('last_arrow_down.png', 'arrow-down'))
         menu.addSeparator()
+        act = menu.addAction("Today's history…", self.open_history)
+        act.setIcon(menu_icon('clock3.png', 'document-open-recent',
+                              'view-calendar'))
         act = menu.addAction('Settings…', self.open_settings)
         act.setIcon(menu_icon('gears1_sc44.png', 'preferences-system',
                               'configure'))
@@ -1703,6 +1714,10 @@ class PcBubbleApp:
             cur = menu.addAction('Auto-detect: {}'.format(mapping))
             cur.setIcon(menu_icon('binocular.png', 'crosshairs'))
             cur.setEnabled(False)
+            edit = menu.addAction('Edit trigger (titles, exceptions)…')
+            edit.setIcon(menu_icon('pencil1.png', 'document-edit'))
+            edit.triggered.connect(
+                lambda: self.edit_auto_rule(sq.habit_name))
             off = menu.addAction('Stop auto-detecting')
             off.setIcon(menu_icon('x_solid.png', 'window-close'))
             off.triggered.connect(
@@ -1713,6 +1728,10 @@ class PcBubbleApp:
             pick.triggered.connect(lambda: open_window_picker(
                 self.auto, sq.habit_name,
                 lambda cls: self._set_auto_mapping(sq.habit_name, cls)))
+            edit = menu.addAction('Edit trigger (titles, exceptions)…')
+            edit.setIcon(menu_icon('pencil1.png', 'document-edit'))
+            edit.triggered.connect(
+                lambda: self.edit_auto_rule(sq.habit_name))
 
         bubble._pin_spread = True   # keep the ring spread under the menu
         menu.exec_(global_pos)
@@ -1742,6 +1761,23 @@ class PcBubbleApp:
     def _clear_auto_mapping(self, habit: str):
         self.auto.clear_mapping(habit)
         FlashLabel('{} auto-detect OFF'.format(habit), self.bubble)
+
+    def edit_auto_rule(self, habit_name: str):
+        """
+        Square menu "Edit trigger…": the full rule editor — window
+        class plus only-when / except-when title patterns, so e.g. a
+        writing VSCode project can be the sole trigger for one habit
+        and an exception for another.
+        """
+        PcAutoDetectDialog(self.auto, habit_name, self.bubble).exec_()
+
+    def open_history(self):
+        """
+        Bubble menu "Today's history…": everything queued to the phone
+        today, newest first, each entry editable (linked start/end/
+        duration) or deletable with a correction event for the phone.
+        """
+        PcHistoryDialog(self.bubble).exec_()
 
     def open_settings(self):
         """Bubble menu "Settings…": habit picker + auto-detect timings."""
