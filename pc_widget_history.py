@@ -10,8 +10,9 @@ dialog reads/edits this file:
 
   ~/.config/pc_bubble_widget/history.json
   {"days": {"YYYY-MM-DD": [entry, ...]}}   entry = {
-      "id":        bridge event id (or a local id when the bridge write
-                   failed — those are marked "failed" and never sent),
+      "id":        bridge event id (a local id while the bridge write
+                   failed — swapped for the bridge's id once the replay
+                   below succeeds),
       "habit":     habit name,
       "kind":      "session" | "tap",
       "start":     "YYYY-MM-DDTHH:MM:SS",
@@ -19,6 +20,8 @@ dialog reads/edits this file:
       "minutes":   int,
       "queued_at": "YYYY-MM-DDTHH:MM:SS",
       "status":    "sent" | "failed",
+      "replayed_at": "YYYY-MM-DDTHH:MM:SS" | absent (set when a failed
+                   entry finally reached the bridge),
       "correction": "edited" | "deleted" | absent
   }
 
@@ -27,6 +30,15 @@ the bridge (kind session_edit / session_delete, carrying `ref_id` plus
 the original values) — the phone inverts the original and applies the
 corrected one. Entries whose correction already went out are marked so
 the UI can show they've been superseded.
+
+OFFLINE BACKLOG: entries whose bridge write failed (status "failed")
+are never discarded. The widget replays them (failed_entries →
+append_event → mark_sent) on its next ack poll once the bridge answers
+again, so timer data is never lost — it uploads whenever the bridge
+(and then the phone) is back. Edits made while an entry was still
+local are folded into the replayed payload; deletions simply never
+replay. Pruning skips unsent entries: they outlive KEEP_DAYS until
+delivered.
 
 Qt-free and side-effect-light so it stays smoke-testable; all errors
 swallow to empty results (a broken history must never crash the widget).
@@ -82,9 +94,22 @@ def _save(data: dict) -> bool:
 
 
 def _prune(data: dict):
-    """Drops day buckets older than KEEP_DAYS (called on every write)."""
+    """
+    Drops day buckets older than KEEP_DAYS (called on every write) —
+    but never drops an entry that hasn't reached the bridge yet: old
+    buckets keep only their unsent ("failed") entries, so the offline
+    backlog survives any amount of downtime.
+    """
     cutoff = (datetime.now() - timedelta(days=KEEP_DAYS)).strftime('%Y-%m-%d')
-    data['days'] = {d: lst for d, lst in data['days'].items() if d >= cutoff}
+    kept = {}
+    for day, lst in data['days'].items():
+        if day >= cutoff:
+            kept[day] = lst
+            continue
+        unsent = [e for e in lst if e.get('status') == 'failed']
+        if unsent:
+            kept[day] = unsent
+    data['days'] = kept
 
 
 def record_event(habit, kind, start, end, minutes, event_id=None):
@@ -173,6 +198,46 @@ def remove_entry(entry_id):
                 _save(data)
                 return before
     return None
+
+
+def failed_entries():
+    """
+    Entries still waiting for their first successful bridge write
+    (status "failed"), OLDEST DAY FIRST — the widget replays them in
+    order when the bridge comes back. Empty list when the backlog is
+    drained (or the history file is unreadable — nothing to replay).
+    """
+    data = _load()
+    out = []
+    for day in sorted(data['days']):
+        out.extend(e for e in data['days'][day]
+                   if e.get('status') == 'failed')
+    return out
+
+
+def mark_sent(entry_id, event_id):
+    """
+    Flips a failed entry to "sent" once its replay finally reached the
+    bridge, swapping the local id for the bridge-assigned one (later
+    corrections reference that id). Any stale "correction" marker is
+    dropped: edits made while the entry was still local were folded
+    into the replayed payload itself, so nothing was superseded on the
+    phone. Returns True when the entry was found and updated.
+    """
+    data = _load()
+    for lst in data['days'].values():
+        for i, e in enumerate(lst):
+            if e.get('id') != entry_id or e.get('status') != 'failed':
+                continue
+            e['id'] = event_id or entry_id
+            e['status'] = 'sent'
+            e.pop('correction', None)
+            e['replayed_at'] = _iso(datetime.now())
+            lst[i] = e
+            _prune(data)
+            _save(data)
+            return True
+    return False
 
 
 def entry_times(entry):

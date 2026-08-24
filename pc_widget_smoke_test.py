@@ -190,9 +190,13 @@ def main() -> int:
     entries = history.today_entries()
     check('history: newest first',
           [e['id'] for e in entries][:2] == ['pc-test-0002', 'pc-test-0001'])
-    check('history: failed bridge write flagged',
-          history.record_event('Reading', 'tap', datetime.now(),
-                               datetime.now(), 0).startswith('local-'))
+    local_id = history.record_event('Reading', 'tap', datetime.now(),
+                                    datetime.now(), 0)
+    check('history: failed bridge write flagged', local_id.startswith('local-'))
+    # remove it again: a leftover failed entry would (correctly) be
+    # replayed at widget construction below — the startup flush is
+    # covered explicitly in [7b], so keep this fixture's backlog empty
+    history.remove_entry(local_id)
 
     check('corrections gated until the phone advertises event_kinds',
           not sync.corrections_supported())
@@ -258,6 +262,8 @@ def main() -> int:
     bubble.stats = widget_mod.HabitStats(tmp_db)
     check('squares built from bridge config',
           [s.habit_name for s in bubble.squares] == ['Meditation', 'Reading'])
+    check('clean history → no replay armed at startup',
+          not bubble._replay_pending)
 
     # config change propagates on poll
     STATE['config']['habits'].append(
@@ -758,6 +764,72 @@ def main() -> int:
           sync.pending_events() is None)
     check('bridge down: append_event → None (flash shows failure)',
           sync.append_event('Reading', kind='tap') is None)
+
+    # ── offline backlog: timer data is never lost ──────────────────────
+    print('[7b] offline backlog replay')
+    bubble.on_square_clicked(bubble.squares[1])   # start Reading
+    bubble.timers['Reading'] = datetime.now() - timedelta(minutes=7)
+    bubble.on_square_clicked(bubble.squares[1])   # stop — bridge is down
+    backlog = history.failed_entries()
+    check('stop while bridge down → failed backlog entry',
+          len(backlog) == 1 and backlog[0]['habit'] == 'Reading'
+          and backlog[0]['status'] == 'failed'
+          and backlog[0]['minutes'] == 7
+          and backlog[0]['kind'] == 'session')
+    check('replay flag armed while bridge down', bubble._replay_pending)
+
+    # edit the entry while still offline — the replay must carry the
+    # EDITED values (nothing was ever sent, so no correction needed)
+    ed_start = datetime.now() - timedelta(minutes=9)
+    history.update_entry(backlog[0]['id'], ed_start,
+                         ed_start + timedelta(minutes=9), 9)
+
+    # bridge comes back → the next ack poll flushes the backlog
+    server, base_url = start_fake_bridge()
+    BRIDGE_PORT = server.server_address[1]
+    os.environ['PC_WIDGET_BRIDGE_URL'] = base_url
+    post_acks_like_phone([e['id'] for e in sync.pending_events()])  # leftovers
+    bubble._poll_acks()
+    check('backlog flushed once the bridge answers',
+          not history.failed_entries() and not bubble._replay_pending)
+    evs = sync.pending_events()
+    check('replayed event carries the edited values',
+          len(evs) == 1 and evs[0]['habit'] == 'Reading'
+          and evs[0]['minutes'] == 9
+          and evs[0]['start'] == ed_start.strftime('%H:%M:%S'))
+    entry = history.find_entry(evs[0]['id']) if evs else None
+    check('history entry flipped to sent under the bridge id',
+          entry is not None and entry['status'] == 'sent'
+          and 'correction' not in entry and 'replayed_at' in entry)
+    check('pending badge shows the replayed event',
+          bubble.pending_by_habit.get('Reading') == 1)
+    post_acks_like_phone([e['id'] for e in sync.pending_events()])
+    bubble._poll_acks()
+    check('phone ack clears the replayed badge',
+          bubble.pending_by_habit.get('Reading', 0) == 0)
+
+    # unsent entries outlive KEEP_DAYS (prune keeps the backlog)
+    old_day = (datetime.now() - timedelta(
+        days=history.KEEP_DAYS + 2)).strftime('%Y-%m-%d')
+    data = {'days': {
+        old_day: [{'id': 'local-old1', 'status': 'failed',
+                   'habit': 'Reading', 'kind': 'tap',
+                   'start': old_day + 'T10:00:00',
+                   'end': old_day + 'T10:00:00', 'minutes': 0,
+                   'queued_at': old_day + 'T10:00:00'},
+                  {'id': 'pc-old2', 'status': 'sent',
+                   'habit': 'Reading', 'kind': 'tap',
+                   'start': old_day + 'T11:00:00',
+                   'end': old_day + 'T11:00:00', 'minutes': 0,
+                   'queued_at': old_day + 'T11:00:00'}],
+    }}
+    history._prune(data)
+    check('prune keeps unsent entries past KEEP_DAYS, drops sent ones',
+          list(data['days']) == [old_day]
+          and [e['id'] for e in data['days'][old_day]] == ['local-old1'])
+    check('mark_sent refuses unknown/already-sent ids',
+          not history.mark_sent('pc-old2', 'x')
+          and not history.mark_sent('nope', 'x'))
 
     # ── auto-detect start rule (a real press inside the window) ────────
     print('[8] auto-detect start rule')

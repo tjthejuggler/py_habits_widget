@@ -591,6 +591,10 @@ class BubbleWidget(QWidget):
         self.squares = []                 # type: list
         self.timers = {}                  # habit name -> datetime (start)
         self.pending_by_habit = {}        # habit name -> queued count
+        # offline backlog: True while history.json holds events whose
+        # bridge write failed (this session or a previous one) — the
+        # ack poll flushes them once the bridge answers again
+        self._replay_pending = bool(widget_history.failed_entries())
         # habit -> {stopped_at, deadline, deduct}: the visible idle
         # countdown state (deadline drives the box, deduct the retroactive
         # end-time correction when it fires)
@@ -925,9 +929,13 @@ class BubbleWidget(QWidget):
                                 minutes=minutes, end=finish)
         # local log for the right-click "Today's history" editor — the
         # bridge prunes events once the phone acks them, so this file is
-        # the only place the day's full list lives
+        # the only place the day's full list lives. When the bridge is
+        # down the entry lands here as status "failed": the offline
+        # backlog that _poll_acks replays once the bridge is back.
         widget_history.record_event(habit_name, kind, begun, finish,
                                     minutes, event_id=event_id)
+        if not event_id:
+            self._replay_pending = True
         if event_id:
             self.pending_by_habit[habit_name] = \
                 self.pending_by_habit.get(habit_name, 0) + 1
@@ -1123,6 +1131,11 @@ class BubbleWidget(QWidget):
         events = pending_events()
         if events is None:
             return  # bridge unreachable — keep current badges
+        if self._replay_pending:
+            # bridge just answered: flush the offline backlog first so
+            # the re-fetch below sees the replayed events too
+            self._replay_failed_events()
+            events = pending_events()
         by_habit = {}
         for e in events:
             h = e.get('habit')
@@ -1149,6 +1162,32 @@ class BubbleWidget(QWidget):
         for sq in self.squares:
             sq.pending = self.pending_by_habit.get(sq.habit_name, 0)
             sq.update()
+
+    def _replay_failed_events(self):
+        """
+        Re-sends the events whose bridge write failed (the bridge was
+        down when their timer stopped). Called from _poll_acks only
+        after the bridge proved reachable, so each send is fast; if the
+        bridge drops mid-sweep the loop stops and the flag stays armed
+        for the next poll. Entries replay with their CURRENT values —
+        edits made in the history dialog while offline are honored,
+        deletions simply never replay — and mark_sent swaps in the
+        bridge-assigned id so later corrections reference it.
+        """
+        for entry in widget_history.failed_entries():
+            start, end = widget_history.entry_times(entry)
+            if start is None:
+                continue          # unreadable times — nothing to send
+            event_id = append_event(
+                entry.get('habit') or '?',
+                kind=entry.get('kind') if entry.get('kind') in
+                ('session', 'tap') else 'tap',
+                start=start, end=end or start,
+                minutes=int(entry.get('minutes') or 0))
+            if not event_id:
+                break             # bridge went away again — retry later
+            widget_history.mark_sent(entry['id'], event_id)
+        self._replay_pending = bool(widget_history.failed_entries())
 
     # ── ticking / painting ──────────────────────────────────────────────
 

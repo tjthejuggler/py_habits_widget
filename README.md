@@ -580,3 +580,37 @@ How it works on this KDE/Wayland machine (`auto_detect.py`):
   git queue. Untracked it (`git rm -r --cached`), added `__pycache__/`
   to `.gitignore`, and committed `requirements.txt` as the rebuild
   recipe. Queue went from 46,588 pending files to a handful.
+
+## PC Bubble Widget — Offline Backlog: Timer Data Is Never Lost (2026-08-24)
+
+- Two offline scenarios, two different answers. **Phone off-network,
+  bridge up**: already safe — the bridge persists un-acked events in
+  `~/.config/tail_bridge/` and the phone drains that queue (long-poll
+  + 2-min watchdog) once back on the LAN. **Bridge unreachable**
+  (crashed / not started / PC rebooted while the widget runs): was a
+  real data-loss hole — `append_event()` returned `None`, the event
+  landed in `history.json` with status `"failed"` and, per the old
+  docstring, "never sent".
+- Fix: a durable widget-side backlog. Failed entries stay in
+  `~/.config/pc_bubble_widget/history.json`; `_poll_acks()` — which
+  already probes the bridge every 1–30 s — flushes them through
+  `_replay_failed_events()` on the first poll where the bridge answers
+  again (so sends are never attempted against a dead bridge, and no
+  UI-thread timeout stacking). The startup `_poll_acks()` call flushes
+  backlogs left over from a previous session the same way.
+- Replay semantics: entries re-send with their **current** values, so
+  edits made in the "Today's history" dialog while offline are folded
+  into the replayed event (no correction needed — the phone never saw
+  the original), and deleted entries simply never replay. On success
+  `mark_sent()` swaps the local id for the bridge-assigned one (later
+  corrections reference it), drops the stale `correction` marker and
+  stamps `replayed_at`. The orange per-habit dot shows the replayed
+  events as pending until the phone acks them — the normal flow.
+- Retention guarantee: `_prune()` no longer drops day buckets that
+  still contain unsent entries — the backlog outlives `KEEP_DAYS` (14
+  d) for however long the bridge is down. Only delivered entries age
+  out.
+- Covered by smoke-test section `[7b] offline backlog replay`
+  (`pc_widget_smoke_test.py`): stop-while-down → failed entry → edit
+  offline → bridge restart → replay carries edited values → id swap →
+  badge → ack; plus prune-keeps-unsent and `mark_sent` guard checks.
