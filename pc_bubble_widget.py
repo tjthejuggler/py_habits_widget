@@ -261,6 +261,7 @@ class HabitSquare(QWidget):
         self._press_pos = None    # global press pos while click-vs-drag is pending
         self._x_rect = None       # hit rect of the ✕ chip (set while rendering)
         self._back_rect = None    # hit rect of the ← chip (set while rendering)
+        self._countdown_rect = None   # hit rect of the countdown chip
         self._edit_rect = None    # hit rect of the ✎ chip (set while rendering)
         self.setFixedSize(SQUARE_D, SQUARE_D)
         self.setMouseTracking(True)   # hover self-heal needs no-button moves
@@ -340,6 +341,17 @@ class HabitSquare(QWidget):
         if e.button() == Qt.LeftButton:
             if self.running:
                 win = self.window()
+                if (self._countdown_rect is not None
+                        and self._countdown_rect.contains(e.pos())):
+                    # the countdown chip: dismiss the pending auto-stop
+                    # and keep the session running ("I'm still on it —
+                    # more time"); must NOT fall through to the
+                    # center-click stop that syncs the phone
+                    win._hide_tooltip()  # type: ignore[attr-defined]
+                    win.cancel_pending_stop(self.habit_name)  # type: ignore[attr-defined]
+                    FlashLabel('{} — countdown off, timer continues'.format(
+                        self.habit_name), win)
+                    return
                 if (self._x_rect is not None
                         and self._x_rect.contains(e.pos())):
                     # the ✕ chip: discard the timer outright — same as
@@ -496,12 +508,14 @@ class HabitSquare(QWidget):
                        Qt.AlignCenter, fmt_elapsed(secs))
 
         # idle countdown: rounded chip, red border, two digits — stuck
-        # slightly out past the body's top-left corner
+        # slightly out past the body's top-left corner; clickable —
+        # a click dismisses the countdown and keeps the session alive
+        self._countdown_rect = None
         if self.countdown_left is not None:
-            draw_countdown_badge(
-                p, QRect(bx - BADGE_STICK, bx - BADGE_STICK,
-                         COUNTDOWN_W, COUNTDOWN_H),
-                self.countdown_left)
+            cr = QRect(bx - BADGE_STICK, bx - BADGE_STICK,
+                       COUNTDOWN_W, COUNTDOWN_H)
+            self._countdown_rect = cr
+            draw_countdown_badge(p, cr, self.countdown_left)
 
         # ✕ (top-right) discards the timer; ← (bottom-left) pulls its
         # start 1 min back; ✎ (bottom-right) stops it for editing —

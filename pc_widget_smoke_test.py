@@ -895,6 +895,89 @@ def main() -> int:
     ctrl._tick()
     check('leaving the window auto-stops', 'Meditation' not in running)
 
+    # v3 regression — the caption race: a window renaming itself (dirty
+    # marker ●, tab switch, AI edits) must NOT re-arm the "press inside
+    # the window" rule; only a real focus change may. This was the
+    # "auto-start works sometimes but not always" bug: editors rename
+    # their window constantly and each rename used to eat the last press.
+    from auto_detect import HAVE_QTDBUS
+    ctrl._backend.active_class = 'code'
+    ctrl._backend.active_caption = 'main.py — code'
+    ctrl._backend.focus.update('code', False, 'main.py — code')
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic()        # press inside…
+    ctrl._input.last_activity = time.monotonic()
+    # …then the window renames itself AFTER the press; the v3 backend
+    # refreshes only the caption the rules match against
+    ctrl._backend.active_caption = '● main.py — code'
+    ctrl._tick()
+    check('caption rename after the press still auto-starts (v3 race fix)',
+          'Meditation' in running)
+    # leave the window → the controller auto-stops (and re-primed for
+    # the next start; never bypass it by editing `running` directly)
+    ctrl._backend.active_class = 'browser'
+    ctrl._backend.focus.update('browser', False, 'web')
+    ctrl._tick()
+    check('v3: leaving the window still auto-stops',
+          'Meditation' not in running)
+    # back in the code window: the (re)activation re-arms the press
+    # rule — the earlier press predates the focus change, no instant
+    # start (this is the anti-alt-tab-raise guarantee, still intact)
+    ctrl._backend.active_class = 'code'
+    ctrl._backend.active_caption = '● main.py — code'
+    ctrl._backend.focus.update('code', False, '● main.py — code', force=True)
+    ctrl._input.last_activity = time.monotonic()
+    ctrl._tick()
+    check('real window (re)activation still re-arms the press rule',
+          'Meditation' not in running)
+
+    if HAVE_QTDBUS:
+        import types
+        from auto_detect import _KWinBackend
+        # _on_active only touches plain attributes — a bare namespace
+        # stands in for the QObject, no DBus registration needed
+        kb = types.SimpleNamespace(
+            active_class=None, active_caption='',
+            active_minimized=False, focus=_FocusTracker())
+        kb.focus.update('code', False, 'main.py — code')
+        kb.focus.changed_at = time.monotonic() - 5
+        _KWinBackend._on_active(kb, 'code', '● main.py — code', False,
+                                'caption')
+        check("caption push refreshes title but doesn't re-arm press",
+              kb.active_caption == '● main.py — code'
+              and kb.focus.changed_at < time.monotonic() - 4)
+        _KWinBackend._on_active(kb, 'code', '● main.py — code', False,
+                                'activated')
+        check('activation push re-arms the press requirement',
+              kb.focus.changed_at >= time.monotonic() - 1)
+
+    # idle-countdown survival: after an idle auto-stop, mere MOUSE
+    # MOVEMENT (no press) must not restart the habit — the visible
+    # countdown has to survive long enough for the user to click it
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic()   # fresh press, after any stop
+    ctrl._input.last_activity = time.monotonic()
+    ctrl._tick()
+    check('press inside starts (idle-countdown setup)',
+          'Meditation' in running)
+    ctrl._input.last_activity = time.monotonic() - 30   # idle → stop
+    ctrl._tick()
+    check('idle auto-stop fires', 'Meditation' not in running)
+    ctrl._input.last_activity = time.monotonic()        # mouse moves again
+    ctrl._tick()
+    check('mouse movement alone does NOT restart (countdown survives)',
+          'Meditation' not in running)
+    ctrl._input.last_press = time.monotonic()           # a real press
+    ctrl._tick()
+    check('a real press after the idle stop resumes the session',
+          'Meditation' in running)
+    # leave → controller auto-stop resets ownership for the next block
+    ctrl._backend.active_class = 'browser'
+    ctrl._backend.focus.update('browser', False, 'web')
+    ctrl._tick()
+    check('leaving after the resume still auto-stops',
+          'Meditation' not in running)
+
     # degraded mode (no input devices): focus alone drives the timer
     ctrl._input.available = False
     ctrl._backend.active_class = 'code'
@@ -918,7 +1001,7 @@ def main() -> int:
     ctrl._backend.active_caption = 'main.py — VSCode'
     ctrl._backend.focus.update('code', False, 'main.py — VSCode')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._input.last_press = time.monotonic()
     ctrl._tick()
     check('same class without the exception still triggers',
           'Meditation' in running)
@@ -938,7 +1021,7 @@ def main() -> int:
     ctrl._backend.focus.update('code', False,
                                'chapter3.md — novel — VSCode')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._input.last_press = time.monotonic()
     ctrl._tick()
     check('only-when: the named project alone triggers',
           'Meditation' in running)

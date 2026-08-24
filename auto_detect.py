@@ -74,29 +74,36 @@ NOISE_CLASSES = {
 OWN_CAPTION_PREFIX = 'Tail PC Widget'   # our bubble/flash/tip windows
 
 # KWin watcher script: pushes the active window (class, caption,
-# minimized) whenever activation/minimize state changes — and since v2,
-# whenever a window's CAPTION changes too: title rules (only-when /
-# except-when patterns) must re-evaluate when the same window renames
-# itself, e.g. an editor whose title carries the open project's name.
+# minimized, REASON) whenever activation/minimize state changes — and
+# since v2, whenever a window's CAPTION changes too: title rules
+# (only-when / except-when patterns) must re-evaluate when the same
+# window renames itself, e.g. an editor whose title carries the open
+# project's name. v3 tags every push with WHY it fired: a caption
+# rename must refresh the title rules WITHOUT re-arming the "press
+# inside the window" requirement — editors rename their window all the
+# time (dirty marker, tab switches, AI edits) and each rename used to
+# invalidate the user's latest keypress, silently deferring auto-start
+# on busy windows (the "works sometimes, not always" bug).
 # Bump _V in the filename to force KWin to reload changed script content.
-WATCH_V = 2
+WATCH_V = 3
 WATCH_SCRIPT_NAME = 'pyhabits_watch_v{}'.format(WATCH_V)
 WATCH_JS = '''
-function push(w) {
-    if (!w) { callDBus("@S@", "@P@", "@I@", "ActiveWindow", "", "", true); return; }
+function push(w, reason) {
+    if (!w) { callDBus("@S@", "@P@", "@I@", "ActiveWindow", "", "", true, reason); return; }
     callDBus("@S@", "@P@", "@I@", "ActiveWindow",
-             String(w.resourceClass), String(w.caption), w.minimized === true);
+             String(w.resourceClass), String(w.caption),
+             w.minimized === true, reason);
 }
 function hook(w) {
     if (!w) return;
-    w.minimizedChanged.connect(function() { push(workspace.activeWindow); });
-    w.activeChanged.connect(function() { push(workspace.activeWindow); });
-    w.captionChanged.connect(function() { push(workspace.activeWindow); });
+    w.minimizedChanged.connect(function() { push(workspace.activeWindow, "minimized"); });
+    w.activeChanged.connect(function() { push(workspace.activeWindow, "active"); });
+    w.captionChanged.connect(function() { push(workspace.activeWindow, "caption"); });
 }
-workspace.windowActivated.connect(function(w) { push(w); });
+workspace.windowActivated.connect(function(w) { push(w, "activated"); });
 workspace.windowAdded.connect(hook);
 workspace.windowList().forEach(hook);
-push(workspace.activeWindow);
+push(workspace.activeWindow, "activated");
 '''
 
 # One-shot KWin script: dumps every window's (class, caption) as JSON
@@ -276,9 +283,9 @@ class _FocusTracker:
         self.key = None
         self.changed_at = time.monotonic()
 
-    def update(self, cls, minimized, caption=''):
+    def update(self, cls, minimized, caption='', force=False):
         key = (cls or None, bool(minimized), caption)
-        if key != self.key:
+        if force or key != self.key:
             self.key = key
             self.changed_at = time.monotonic()
             return True
@@ -307,9 +314,9 @@ if HAVE_QTDBUS:
         def WindowList(self, payload):
             self._backend._on_window_list(payload)
 
-        @pyqtSlot(str, str, bool)
-        def ActiveWindow(self, cls, caption, minimized):
-            self._backend._on_active(cls, caption, minimized)
+        @pyqtSlot(str, str, bool, str)
+        def ActiveWindow(self, cls, caption, minimized, reason):
+            self._backend._on_active(cls, caption, minimized, reason)
 
 
 class _KWinBackend(QObject):
@@ -380,6 +387,12 @@ class _KWinBackend(QObject):
         except OSError:
             return
         self._scripting('unloadScript', WATCH_SCRIPT_NAME)
+        # older widget builds left their watcher loaded under a
+        # versioned name; a stale v2 would keep calling the old
+        # 3-argument DBus signature into our new 4-argument adaptor
+        for old_v in range(1, WATCH_V):
+            self._scripting('unloadScript',
+                            'pyhabits_watch_v{}'.format(old_v))
         self._scripting('loadScript', watch_js, WATCH_SCRIPT_NAME)
         self._scripting('start')    # script pushes active window on load
 
@@ -431,11 +444,19 @@ class _KWinBackend(QObject):
 
     # ── active window events ─────────────────────────────────────────────
 
-    def _on_active(self, cls, caption, minimized):
-        self.focus.update(cls, bool(minimized), caption)
+    def _on_active(self, cls, caption, minimized, reason=''):
+        # A caption-only push (reason 'caption') refreshes the title
+        # the rules match against but must NOT re-arm the "press inside
+        # the window" requirement — the user never left the window just
+        # because it renamed itself. 'activated' always re-arms: a new
+        # window took focus, so the press that raised it may not count
+        # as interacting with it.
         self.active_class = cls or None
         self.active_caption = caption or ''
         self.active_minimized = bool(minimized)
+        if reason != 'caption':
+            self.focus.update(cls, bool(minimized), caption,
+                              force=(reason == 'activated'))
 
     # ── helpers ──────────────────────────────────────────────────────────
 
@@ -621,6 +642,7 @@ class AutoDetectController(QObject):
         self._idle_seconds = IDLE_SECONDS_DEFAULT
         self._countdown_seconds = COUNTDOWN_SECONDS_DEFAULT
         self._auto_started = set()   # habits whose timer WE started
+        self._auto_stopped_at = {}   # habit → when WE requested the stop
         self._suppress = set()       # manual stop → no restart until unfocus
         self._backend = None
         self._input = InputActivityMonitor()
@@ -827,12 +849,22 @@ class AutoDetectController(QObject):
             if habit in self._auto_started:
                 if not focused or not user_active:
                     self._auto_started.discard(habit)
+                    self._auto_stopped_at[habit] = time.monotonic()
                     self._on_stop(habit)
-            elif (focused and user_active and interacted
-                    and habit not in self._suppress
-                    and not self._is_running(habit)):
-                self._auto_started.add(habit)
-                self._on_start(habit)
+            else:
+                # resuming after OUR idle stop demands a real press
+                # AFTER that stop: mere mouse movement refreshes
+                # `user_active` and must NOT swallow the visible
+                # countdown before the user can click it
+                resumed = (self._input.last_press >
+                           self._auto_stopped_at.get(habit, 0.0)
+                           if self._input.available else True)
+                if (focused and user_active and interacted and resumed
+                        and habit not in self._suppress
+                        and not self._is_running(habit)):
+                    self._auto_started.add(habit)
+                    self._auto_stopped_at.pop(habit, None)
+                    self._on_start(habit)
 
 
 # ── picker popup ───────────────────────────────────────────────────────────

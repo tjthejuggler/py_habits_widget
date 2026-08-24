@@ -614,3 +614,45 @@ How it works on this KDE/Wayland machine (`auto_detect.py`):
   (`pc_widget_smoke_test.py`): stop-while-down → failed entry → edit
   offline → bridge restart → replay carries edited values → id swap →
   badge → ack; plus prune-keeps-unsent and `mark_sent` guard checks.
+
+## PC Bubble Widget — Auto-Detect v3 Caption Race + Clickable Countdown (2026-08-24)
+
+Two fixes:
+
+- **Auto-detect "works sometimes" (caption race).** The KWin watcher
+  (v2) pushed an event every time the active window's CAPTION changed —
+  added so title rules re-evaluate when a window renames itself. But
+  `_on_active()` fed every push into `_FocusTracker`, bumping
+  `changed_at` — the timestamp the "a real press must land INSIDE the
+  window after it became active" rule compares against. Editors rename
+  their window constantly (dirty ● marker, tab switches, AI edits,
+  terminal task badges), and every rename silently invalidated the
+  user's latest keypress → auto-start deferred indefinitely on busy
+  windows. v3 tags every push with a REASON (`activated` / `active` /
+  `minimized` / `caption`): caption-only pushes refresh the title the
+  rules match against but never re-arm the press requirement;
+  `activated` always re-arms (new window took focus — the anti-
+  alt-tab-raise guarantee is intact). `WATCH_V` bumped to 3 so KWin
+  reloads the script; stale v1/v2 scripts are unloaded on install.
+  Regression-covered in smoke-test section `[8]`.
+- **Countdown chip click ended the timer.** The idle-countdown chip is
+  painted onto the square but had no hit-test in `mousePressEvent()`,
+  so clicking it fell through to the center-click path — timer stopped
+  and the session synced to the phone. The chip now carries
+  `_countdown_rect` (like the ✕ / ← / ✎ chips); clicking it calls
+  `cancel_pending_stop()` — the countdown box disappears and the
+  session keeps running ("I'm still on it — more time"). The session
+  becomes user-owned: auto-detect will not re-stop it later.
+
+### Follow-up (same day): mouse movement no longer swallows the countdown
+
+With the caption race fixed, a latent flaw surfaced: `user_active` ("not
+idle") is refreshed by ANY evdev input — including pure mouse movement —
+so merely moving the cursor (e.g. toward the bubble to click the
+countdown) re-fired `on_start` and cancelled the pending countdown
+before it could be clicked. `_tick()` now stamps
+`_auto_stopped_at[habit]` when the controller requests a stop, and the
+start branch additionally requires a real press AFTER that stamp
+(`resumed`). Auto-start/resume therefore only ever fires on an actual
+key or button press in the mapped window — never on hover or movement.
+Covered by the "idle-countdown survival" checks in smoke-test `[8]`.
