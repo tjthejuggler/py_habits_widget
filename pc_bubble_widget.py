@@ -1251,7 +1251,14 @@ class BubbleWidget(QWidget):
         self._hover_set.clear()
         self._leave_timer.stop()
         wh = self.windowHandle()
-        if wh is not None and wh.startSystemMove():
+        # Wayland only: ask the compositor to move the window. On xcb
+        # (X11 / XWayland) startSystemMove() would post _NET_WM_MOVERESIZE,
+        # which no WM honors for X11BypassWindowManagerHint windows —
+        # Qt still reports success, so the drag would silently die.
+        # There the proven manual offset drag below is the right path.
+        if (wh is not None
+                and QApplication.platformName() != 'xcb'
+                and wh.startSystemMove()):
             self._drag_offset = None
             return
         self._drag_offset = QCursor.pos() - self.frameGeometry().topLeft()

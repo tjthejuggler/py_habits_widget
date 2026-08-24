@@ -534,3 +534,49 @@ How it works on this KDE/Wayland machine (`auto_detect.py`):
   writes, the `event_kinds` gate, edit/delete orig payloads,
   correction queueing) and six new checks in **[8]** (except-when /
   only-when matching, legacy + dict persistence round-trip).
+
+## PC Bubble Widget — Python 3.14 Venv Rebuild (2026-08-24)
+
+- An Ubuntu upgrade removed the Python 3.12/3.13 interpreters the
+  project venv (`./py_habits_widget`) was built against; its
+  `bin/python` symlink silently resolved to `/usr/bin/python3.14`,
+  which could not see the old `lib/python3.1x/site-packages`, so
+  `start_pc_bubble.sh` died with `ModuleNotFoundError: No module named
+  'PyQt5'`.
+- Fix: rebuilt the venv with `python3.14 -m venv` and reinstalled the
+  full package set. Versions were recovered from the old venv's
+  dist-info directories into a new tracked
+  [`requirements.txt`](requirements.txt) (bounded ranges instead of
+  strict pins so pip can pick cp314-compatible builds — e.g. numpy
+  2.2.6/pandas 2.2.3 have no 3.14 wheels).
+- The broken venv is kept at `./py_habits_widget_old_venv_backup`
+  (git-ignored); delete it once everything looks good.
+- Verified: all imports OK (Qt 5.15.14), the full
+  `pc_widget_smoke_test.py` suite passes, and `pc_bubble_widget.py`
+  runs. To rebuild after a future Ubuntu/Python upgrade:
+  `python3.X -m venv py_habits_widget && ./py_habits_widget/bin/pip install -r requirements.txt`.
+
+## PC Bubble Widget — Wayland → XWayland (xcb) Fix (2026-08-24)
+
+- The same Ubuntu upgrade also switched the session from X11 to
+  **Wayland (Plasma 6.6)**. The bubble opened but was dead in the
+  water: not draggable, not clickable, auto-detect timers useless —
+  the widget's core mechanics are X11-only (`Qt.X11BypassWindowManagerHint`
+  for the click-anywhere always-on-top overlay, manual `move()`-based
+  dragging, global `QCursor.pos()` polling for the hover spread).
+- Fix: `start_pc_bubble.sh` now exports **`QT_QPA_PLATFORM=xcb`**, so
+  the widget runs under XWayland and gets full X11 behaviour back
+  (drag, clicks, overlay stacking, cursor polling, saved positions).
+- `BubbleWidget.begin_widget_drag()` only tries the compositor
+  `startSystemMove()` path on Wayland now: on xcb Qt posts
+  `_NET_WM_MOVERESIZE`, which no WM honors for bypass-WM windows —
+  Qt reports success, so the drag would silently die. On xcb the
+  proven manual offset drag runs instead.
+- Auto-detect is unaffected by the platform switch: its KWin backend
+  talks to KWin over DBus (verified live on Plasma 6.6 — active
+  window events arrive instantly) and its idle monitor reads evdev.
+- Git hygiene: the venv had been committed before `/py_habits_widget`
+  landed in `.gitignore`, so the 3.14 rebuild put ~46k files into the
+  git queue. Untracked it (`git rm -r --cached`), added `__pycache__/`
+  to `.gitignore`, and committed `requirements.txt` as the rebuild
+  recipe. Queue went from 46,588 pending files to a handful.
