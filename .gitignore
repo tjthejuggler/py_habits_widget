@@ -5,5 +5,8 @@ output.csv
 /bar_chart_race_videos
 *.mp4
 /py_habits_widget
+/py_habits_widget_old_venv_backup
+__pycache__/
+*.pyc
 # Memory Bank (local AI context)
 memory-bank/
