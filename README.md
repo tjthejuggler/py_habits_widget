@@ -656,3 +656,62 @@ start branch additionally requires a real press AFTER that stamp
 (`resumed`). Auto-start/resume therefore only ever fires on an actual
 key or button press in the mapped window — never on hover or movement.
 Covered by the "idle-countdown survival" checks in smoke-test `[8]`.
+
+## PC Bubble Widget — A Chip: Per-Habit Auto Pause/Arm Toggle (2026-08-24)
+
+Habits with an auto-detect mapping now carry an **A chip on the
+middle-right of their square** (green `A` = armed, grey struck-through
+`A` = paused) that toggles auto for that habit without touching the
+mapping itself. While the timer runs it is the same size as the ✕ / ← /
+✎ ornament chips, shares their x position (sticking out past the right
+edge), and sits vertically centered between the ✕ (top-right) and ✎
+(bottom-right); idle squares keep it just inside the body:
+
+- **Pause** (A → grey): auto neither starts nor stops the timer. A
+  session auto-detect started keeps running when its window loses
+  focus — it simply becomes manual; a pending idle-countdown is
+  cancelled too. Use case: keep the timer going although you're
+  leaving the program that triggers it.
+- **Arm** (A → green): auto works as before, plus a running MANUAL
+  session is adopted the moment its mapped window is (or next
+  becomes) focused — so it will be auto-stopped on the way out. Use
+  case: start a timer by hand, then switch it over to auto as you
+  move into its program. Adoption is deferred until the window is
+  actually focused so arming away from the window never kills the
+  session prematurely.
+
+Implementation: `AutoDetectController` gains an `_auto_disabled` set
+(persisted as `auto_disabled` in `auto_detect.json`, re-validated
+against live mappings on load) and an `_adopt_pending` set the 1 Hz
+`_tick()` drains on focus; `HabitSquare` paints/hit-tests the chip
+(`set_auto_state()`, `_auto_rect`), `BubbleWidget` exposes
+`toggle_auto()` / `refresh_auto_states()` seams, and `PcBubbleApp`
+wires them to `toggle_auto_detect()` / `auto_state_for()` with flash
+feedback. The chip shows on idle and running squares alike, the
+square tooltip reports the state, and `rebuild_squares()` re-pushes
+states after config changes. Covered by smoke-test sections `[2b]`
+(chip render + click routing) and `[8c]` (pause/arm/adopt/persist).
+
+### Follow-up (same day): bigger running squares + core A / # chips
+
+The squares and the center circle were getting cluttered with chips:
+
+- **Bigger targets.** Running squares now grow 45% (`RUN_GROW` 1.30 →
+  1.45, body 60 → 67 px) and the center circle grew to 64 px
+  (`BUBBLE_D` 56 → 64, `CORE_PAD` 14 → 18 → `CORE_D` 100) — all ring
+  radii and the window size derive from these constants, so everything
+  scales together.
+- **Core A chip.** While 2+ timers run AND 2+ of them belong to
+  auto-mapped habits, the circle carries an A chip on its middle-right
+  rim (green while ALL of those habits are armed, grey otherwise). One
+  click flips the whole set: all armed → pause all (pending countdowns
+  included), otherwise arm all — the all-timers twin of the squares' A
+  chips (`PcBubbleApp.toggle_auto_all`).
+- **Core # chip.** While 2+ idle countdowns pend, the circle carries a
+  `#` chip upper-left in the countdown chips' red styling — one click
+  dismisses every pending auto-stop countdown at once and all those
+  sessions keep running (`BubbleWidget.cancel_all_pending_stops`).
+- `BubbleCore.badge_rects()` now returns a dict
+  (`x`/`back`/`auto`/`auto_on`/`count`); the container hit-tests all
+  four chips in one dispatch. Covered by the new core-chip checks in
+  smoke-test `[2b]`/`[3b]`.

@@ -96,10 +96,10 @@ def show_tip_text(pos, text, target):
 def hide_tip_text():
     QToolTip.hideText()
 
-BUBBLE_D = 56          # bubble diameter (px)
+BUBBLE_D = 64          # bubble diameter (px)
 SQUARE_D = 46          # habit square size (px)
-RUN_GROW = 1.30        # running squares grow 30% — room for ✕ + countdown
-SQUARE_D_RUN = int(round(SQUARE_D * RUN_GROW))   # 46 → 60 while running
+RUN_GROW = 1.45        # running squares grow 45% — room for ✕/←/✎/A + countdown
+SQUARE_D_RUN = int(round(SQUARE_D * RUN_GROW))   # 46 → 67 while running
 # running squares carry corner chips (✕ / countdown / ←) that stick a
 # little past the body — the widget grows a transparent margin for them
 BADGE_OVERHANG = 6     # transparent margin around a running square's body
@@ -113,7 +113,7 @@ REST_GAP = 4           # bubble↔square gap at rest — just a sliver
 REST_R = BUBBLE_D // 2 + REST_GAP + SQUARE_D // 2   # base rest ring; running squares sit RUN_GAP further out
 TUCK_R = BUBBLE_D // 2 + SQUARE_D // 2 - 26         # idle: mostly BEHIND the bubble
 SPREAD_PAD = 10        # ring spacing per square when spread out for clicking
-CORE_PAD = 14          # margin around the circle for its all-timers chips
+CORE_PAD = 18          # margin around the circle for its all-timers chips
 CORE_D = BUBBLE_D + 2 * CORE_PAD   # center-circle widget side
 CORE_BADGE_D = 22      # the circle's ✕ / ← chips (act on ALL timers)
 DRAG_THRESHOLD = 8     # px before a square press becomes a whole-widget drag
@@ -129,6 +129,8 @@ DOT_ACKED = QColor(82, 196, 26)       # green dot: phone confirmed
 TEXT_COLOR = QColor(235, 235, 235)
 CANCEL_RED = QColor(232, 72, 72)       # ✕ strokes + countdown border
 OVERLAY_BG = QColor(12, 12, 14, 235)   # countdown box / ✕ button fill
+AUTO_ON = QColor(82, 196, 26)          # A chip: auto-detect armed
+AUTO_OFF = QColor(130, 130, 138)       # A chip: auto-detect paused
 
 # Ack-poll cadence: 1 s while events are queued (the phone long-polls the
 # bridge, so its ack usually lands ~1 s after the timer stops), 30 s when
@@ -244,6 +246,35 @@ def draw_countdown_badge(p: QPainter, rect: QRect, seconds_left):
                '{:02d}'.format(max(0, int(seconds_left)) % 100))
 
 
+def draw_auto_badge(p: QPainter, rect: QRect, on: bool):
+    """
+    A chip — the middle-right auto toggle on squares with an
+    auto-detect mapping. Green A = armed (the window starts AND stops
+    the timer); grey struck-through A = paused (the mapping stays, but
+    a running timer keeps going when its window loses focus).
+    """
+    color = AUTO_ON if on else AUTO_OFF
+    _badge_box(p, rect, color)
+    p.setPen(color)
+    p.setFont(QFont('Sans', 9, QFont.Bold))
+    p.drawText(rect, Qt.AlignCenter, 'A')
+    if not on:
+        cy = rect.center().y()
+        p.drawLine(rect.left() + 3, cy, rect.right() - 3, cy)
+
+
+def draw_countdown_all_badge(p: QPainter, rect: QRect):
+    """
+    The core's # chip — the countdown chip's box and colouring with a
+    single # standing for "several idle countdowns pend"; a click
+    dismisses every one of them (all sessions keep running).
+    """
+    _badge_box(p, rect, CANCEL_RED)
+    p.setPen(TEXT_COLOR)
+    p.setFont(QFont('Sans', 9, QFont.Bold))
+    p.drawText(rect, Qt.AlignCenter, '#')
+
+
 class HabitSquare(QWidget):
     """One habit square: click to start/stop its timer."""
 
@@ -263,6 +294,8 @@ class HabitSquare(QWidget):
         self._back_rect = None    # hit rect of the ← chip (set while rendering)
         self._countdown_rect = None   # hit rect of the countdown chip
         self._edit_rect = None    # hit rect of the ✎ chip (set while rendering)
+        self.auto_on = None       # A-chip state: None/True/False (from the app)
+        self._auto_rect = None    # hit rect of the A chip (set while rendering)
         self.setFixedSize(SQUARE_D, SQUARE_D)
         self.setMouseTracking(True)   # hover self-heal needs no-button moves
         self.setCursor(Qt.PointingHandCursor)
@@ -274,6 +307,12 @@ class HabitSquare(QWidget):
         d = square_d(self.running)
         if self.width() != d or self.height() != d:
             self.setFixedSize(d, d)
+
+    def set_auto_state(self, on):
+        """A-chip state from the app: None (no mapping) / True / False."""
+        if on != self.auto_on:
+            self.auto_on = on
+            self.update()
 
     def _load_icon(self):
         overrides = {self.habit_name: self.icon_name} if self.icon_name else None
@@ -335,10 +374,23 @@ class HabitSquare(QWidget):
             lines.append('{} events waiting for the phone to sync'.format(
                 self.pending) if self.pending != 1
                 else 'waiting for the phone to sync')
+        if self.auto_on is True:
+            lines.append('auto ON — window starts/stops (A: pause)')
+        elif self.auto_on is False:
+            lines.append('auto paused — timer is manual (A: arm)')
         return lines
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
+            if (self._auto_rect is not None
+                    and self._auto_rect.contains(e.pos())):
+                # the A chip (middle-right, mapped habits only): pause /
+                # arm auto for this habit — must NOT fall through to the
+                # center click that toggles the timer
+                win = self.window()
+                win._hide_tooltip()  # type: ignore[attr-defined]
+                win.toggle_auto(self.habit_name)  # type: ignore[attr-defined]
+                return
             if self.running:
                 win = self.window()
                 if (self._countdown_rect is not None
@@ -538,6 +590,22 @@ class HabitSquare(QWidget):
             self._edit_rect = er
             draw_edit_badge(p, er)
 
+        # A chip (middle-right): mapped habits only — pause/arm the
+        # auto-detect without touching the mapping. BADGE_D-sized like
+        # the corner ornaments; while running it shares their exact x
+        # (sticking out past the right edge) and sits vertically
+        # centered between the ✕ (top-right) and ✎ (bottom-right).
+        # Idle squares keep it just inside the body. Drawn on idle AND
+        # running squares alike: a manual session can be armed before
+        # entering the program, an auto session paused to outlive it
+        self._auto_rect = None
+        if self.auto_on is not None:
+            ax = (bx + bd - BADGE_D + BADGE_STICK) if self.running \
+                else (bx + bd - BADGE_D - 2)
+            ar = QRect(ax, bx + bd // 2 - BADGE_D // 2, BADGE_D, BADGE_D)
+            self._auto_rect = ar
+            draw_auto_badge(p, ar, self.auto_on)
+
         # sync dot: inside the body's top-right, clear of the ✕ chip
         dot_x = (bx + bd - 26) if self.running else (d - 12)
         dot_y = (bx + 4) if self.running else 5
@@ -615,6 +683,9 @@ class BubbleWidget(QWidget):
         self.pending_auto_stops = {}
         self._grace_timers = {}           # habit -> single-shot countdown QTimer
         self.auto_note_toggle = None      # set by PcBubbleApp (auto-detect)
+        self.auto_toggle = None           # A chip -> PcBubbleApp.toggle_auto_detect
+        self.auto_state_provider = None   # habit -> None/True/False (A chip)
+        self.auto_toggle_all = None       # core A chip -> PcBubbleApp.toggle_auto_all
         self._drag_offset = None          # type: QPoint | None
         self._config_sig = None          # (name, icon, minutes_primary) tuple
         self._spread_r = REST_R           # spread ring radius (per habit count)
@@ -731,6 +802,7 @@ class BubbleWidget(QWidget):
         for name in gone:
             del self.timers[name]
         self._apply_pending_badges()
+        self.refresh_auto_states()   # A chips follow the app's controller
         self._place_core()
         self._kick_anim()  # glide out if the mouse is already near
         self.update()
@@ -892,6 +964,38 @@ class BubbleWidget(QWidget):
             self.stop_timer(name)
         if self.auto_note_toggle is not None:
             self.auto_note_toggle(name, name in self.timers)
+
+    def toggle_auto(self, habit_name: str):
+        """The square's A chip: pause/arm this habit's auto-detect."""
+        if self.auto_toggle is not None:
+            self.auto_toggle(habit_name)
+
+    def refresh_auto_states(self):
+        """Push every square's A-chip state from the app's controller."""
+        if self.auto_state_provider is None:
+            return
+        for sq in self.squares:
+            sq.set_auto_state(self.auto_state_provider(sq.habit_name))
+        self.core.update()   # the core's A chip colour follows suit
+
+    def toggle_auto_all(self):
+        """The core's A chip: arm/pause auto for every running mapped habit."""
+        if self.auto_toggle_all is not None:
+            self.auto_toggle_all()
+
+    def cancel_all_pending_stops(self):
+        """
+        The core's # chip: dismiss every pending auto-stop countdown at
+        once — all those sessions keep running ("I'm still on it").
+        """
+        names = list(self.pending_auto_stops)
+        for habit_name in names:
+            self._cancel_pending_stop(habit_name)
+        if names:
+            self._save_state()
+            FlashLabel('# countdowns off — {} timers continue'.format(
+                len(names)), self)
+        self.core.update()
 
     def start_timer(self, habit_name: str) -> bool:
         """Starts a habit's timer (manual click or auto-detect)."""
@@ -1055,11 +1159,13 @@ class BubbleWidget(QWidget):
         }
         self._arm_grace(habit_name, countdown_s)
         self._update_countdown_displays()
+        self.core.update()   # the core's # chip may just have appeared
         self._save_state()
 
     def cancel_pending_stop(self, habit_name: str):
         """Activity resumed → the countdown dies, the session keeps running."""
         self._cancel_pending_stop(habit_name)
+        self.core.update()   # the core's # chip may need to disappear
         self._save_state()
 
     def finalize_pending_stops(self):
@@ -1322,14 +1428,18 @@ class BubbleWidget(QWidget):
             if len(self.timers) > 1:
                 # the core's all-timers chips (painted on the circle,
                 # hit-tested here — the core itself is mouse-transparent)
-                xr, br = self.core.badge_rects()
+                badges = self.core.badge_rects()
                 core_pos = self.core.pos()
-                if xr is not None and xr.translated(core_pos).contains(e.pos()):
-                    self.cancel_all_timers()   # ✕ on every timer at once
-                    return
-                if br is not None and br.translated(core_pos).contains(e.pos()):
-                    self.backdate_all_timers()  # ← on every timer at once
-                    return
+                for key, action in (
+                    ('x', self.cancel_all_timers),          # ✕ all
+                    ('back', self.backdate_all_timers),     # ← all
+                    ('auto', self.toggle_auto_all),         # A arm/pause all
+                    ('count', self.cancel_all_pending_stops),  # # all
+                ):
+                    r = badges.get(key)
+                    if r is not None and r.translated(core_pos).contains(e.pos()):
+                        action()
+                        return
             if (self.timers and math.hypot(e.pos().x() - c.x(),
                                            e.pos().y() - c.y())
                     <= BUBBLE_D / 2):
@@ -1478,8 +1588,10 @@ class BubbleCore(QWidget):
     and hovering the middle behave exactly as they did when the
     container painted the circle itself. While 2+ timers run it also
     carries ✕ / ← chips on its rim — the same actions as the
-    squares' chips, applied to ALL running timers at once (the
-    container hit-tests them; it sees the clicks).
+    squares' chips, applied to ALL running timers at once — plus an
+    A chip while 2+ of the running timers are auto-mapped (arm/pause
+    auto for all of them) and a # chip while 2+ idle countdowns pend
+    (dismiss them all; the container hit-tests them; it sees the clicks).
     """
 
     def __init__(self, parent):
@@ -1498,16 +1610,43 @@ class BubbleCore(QWidget):
 
     def badge_rects(self):
         """
-        The ✕ (upper-right rim) and ← (lower-left rim) chip rects in
-        core coordinates — or (None, None) unless 2+ timers run.
+        The core's all-timers chips, in core coordinates — each None
+        unless its condition is met:
+
+          'x'      ✕ upper-right rim — 2+ timers run (discard all)
+          'back'   ← lower-left rim — 2+ timers run (backdate all)
+          'auto'   A middle-right rim — 2+ of the running timers belong
+                   to auto-mapped habits; 'auto_on' is True only while
+                   ALL of them are armed (green) — a click flips the
+                   whole set to the opposite state
+          'count'  # upper-left rim, countdown styling — 2+ idle
+                   countdowns pend; a click dismisses every one
         """
-        if len(self.window().timers) < 2:
-            return None, None
+        win = self.window()
+        out = {'x': None, 'back': None, 'auto': None, 'auto_on': None,
+               'count': None}
+        if len(win.timers) < 2:
+            return out
         k = int((BUBBLE_D / 2 - 4) * 0.7071)   # chips sit on the rim
         c = CORE_D // 2
         half = CORE_BADGE_D // 2
-        return (QRect(c + k - half, c - k - half, CORE_BADGE_D, CORE_BADGE_D),
-                QRect(c - k - half, c + k - half, CORE_BADGE_D, CORE_BADGE_D))
+        out['x'] = QRect(c + k - half, c - k - half,
+                         CORE_BADGE_D, CORE_BADGE_D)
+        out['back'] = QRect(c - k - half, c + k - half,
+                            CORE_BADGE_D, CORE_BADGE_D)
+        provider = win.auto_state_provider
+        if provider is not None:
+            mapped = [s for s in (provider(h) for h in win.timers)
+                      if s is not None]
+            if len(mapped) >= 2:
+                out['auto'] = QRect(c + k - half, c - half,
+                                    CORE_BADGE_D, CORE_BADGE_D)
+                out['auto_on'] = all(mapped)
+        if len(win.pending_auto_stops) >= 2:
+            out['count'] = QRect(c - k - COUNTDOWN_W // 2,
+                                 c - k - COUNTDOWN_H // 2,
+                                 COUNTDOWN_W, COUNTDOWN_H)
+        return out
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -1527,10 +1666,14 @@ class BubbleCore(QWidget):
             p.setPen(TEXT_COLOR)
             p.setFont(QFont('Sans', 12, QFont.Bold))
             p.drawText(self.rect(), Qt.AlignCenter, 'tail')
-        xr, br = self.badge_rects()
-        if xr is not None:
-            draw_x_badge(p, xr)
-            draw_back_badge(p, br)
+        badges = self.badge_rects()
+        if badges['x'] is not None:
+            draw_x_badge(p, badges['x'])
+            draw_back_badge(p, badges['back'])
+        if badges['auto'] is not None:
+            draw_auto_badge(p, badges['auto'], badges['auto_on'])
+        if badges['count'] is not None:
+            draw_countdown_all_badge(p, badges['count'])
         p.end()
 
 
@@ -1667,7 +1810,11 @@ class PcBubbleApp:
                                      for sq in self.bubble.squares},
         )
         self.bubble.auto_note_toggle = self.auto.note_manual_toggle
+        self.bubble.auto_toggle = self.toggle_auto_detect
+        self.bubble.auto_state_provider = self.auto_state_for
+        self.bubble.auto_toggle_all = self.toggle_auto_all
         self.auto.start()
+        self.bubble.refresh_auto_states()
 
     def _auto_started(self, habit: str):
         # activity resumed before the countdown ran out → cancel the
@@ -1687,6 +1834,57 @@ class PcBubbleApp:
         self.bubble.request_auto_stop(
             habit, countdown_s=countdown,
             deduct_s=self.auto.idle_seconds() + countdown)
+
+    def auto_state_for(self, habit: str):
+        """A-chip state: None (unmapped), True (armed) or False (paused)."""
+        if self.auto.mapping_for(habit) is None:
+            return None
+        return self.auto.auto_enabled(habit)
+
+    def toggle_auto_detect(self, habit: str):
+        """
+        The square's A chip: pause/arm auto for one habit without
+        touching its mapping. Pausing keeps a running session alive
+        when its window loses focus — it simply becomes manual, and a
+        countdown auto already armed dies too. Arming adopts a running
+        manual session the moment its window is focused, so auto stops
+        it again on the way out.
+        """
+        if self.auto.mapping_for(habit) is None:
+            return
+        enable = not self.auto.auto_enabled(habit)
+        self.auto.set_auto_enabled(habit, enable)
+        if enable:
+            FlashLabel('{} auto⟳ ON'.format(habit), self.bubble)
+        else:
+            if habit in self.bubble.pending_auto_stops:
+                self.bubble.cancel_pending_stop(habit)
+            FlashLabel('{} auto⟳ OFF — timer keeps running'.format(habit),
+                       self.bubble)
+        self.bubble.refresh_auto_states()
+
+    def toggle_auto_all(self):
+        """
+        The core's A chip: arm/pause auto for every RUNNING habit with
+        a mapping in one go — the all-timers twin of the squares' A
+        chips. Flips the set to the opposite of "all armed"; pausing
+        also dismisses those habits' pending auto-stop countdowns (the
+        point is to keep the sessions running).
+        """
+        habits = [h for h in self.bubble.timers
+                  if self.auto.mapping_for(h) is not None]
+        if len(habits) < 2:
+            return
+        enable = not all(self.auto.auto_enabled(h) for h in habits)
+        for h in habits:
+            self.auto.set_auto_enabled(h, enable)
+        if not enable:
+            for h in habits:
+                if h in self.bubble.pending_auto_stops:
+                    self.bubble.cancel_pending_stop(h)
+        FlashLabel('auto⟳ {} — {} running timers'.format(
+            'ON' if enable else 'OFF', len(habits)), self.bubble)
+        self.bubble.refresh_auto_states()
 
     def on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -1817,10 +2015,12 @@ class PcBubbleApp:
         self.auto.set_mapping(habit, window_class)
         FlashLabel('{} ↔ {} auto-detect ON'.format(habit, window_class),
                    self.bubble)
+        self.bubble.refresh_auto_states()
 
     def _clear_auto_mapping(self, habit: str):
         self.auto.clear_mapping(habit)
         FlashLabel('{} auto-detect OFF'.format(habit), self.bubble)
+        self.bubble.refresh_auto_states()
 
     def edit_auto_rule(self, habit_name: str):
         """
@@ -1830,6 +2030,7 @@ class PcBubbleApp:
         and an exception for another.
         """
         PcAutoDetectDialog(self.auto, habit_name, self.bubble).exec_()
+        self.bubble.refresh_auto_states()
 
     def open_history(self):
         """

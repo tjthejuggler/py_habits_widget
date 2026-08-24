@@ -379,6 +379,72 @@ def main() -> int:
           and saved['pending_stops']['Meditation']['deduct'] == 35)
     bubble._finalize_auto_stop('Meditation')          # leave state clean
 
+    # A chip (auto toggle): rendered middle-right on mapped squares,
+    # clicks routed through the app callback the bubble exposes
+    sq = bubble.squares[0]
+    sq.set_auto_state(True)
+    sq._render_body()
+    check('A chip renders middle-right when the habit has auto',
+          sq._auto_rect is not None
+          and abs(sq._auto_rect.center().y() - sq.height() // 2) <= 1
+          and sq._auto_rect.center().x() > sq.width() // 2)
+
+    # running square: the A chip matches the ✕ / ✎ ornaments — same
+    # size, their exact x, vertically centered between the two of them
+    bubble.start_timer('Meditation')
+    sq._render_body()
+    check('A chip aligns with the ✕/✎ chips (size, x, centered between)',
+          sq._auto_rect is not None and sq._x_rect is not None
+          and sq._edit_rect is not None
+          and sq._auto_rect.width() == sq._x_rect.width()
+          and sq._auto_rect.x() == sq._x_rect.x()
+          and sq._auto_rect.center().y()
+          == (sq._x_rect.center().y() + sq._edit_rect.center().y()) // 2)
+    bubble.cancel_timer('Meditation', flash=False)
+    sq.set_auto_state(None)
+    sq._render_body()
+    check('A chip hidden when the habit has no auto mapping',
+          sq._auto_rect is None)
+    toggled = []
+    bubble.auto_toggle = toggled.append
+    bubble.toggle_auto('Meditation')
+    bubble.auto_toggle = None
+    check('A-chip clicks route to the app callback',
+          toggled == ['Meditation'])
+
+    # core chips: with 2+ timers, 2+ of them auto-mapped, and 2+
+    # pending countdowns, the circle carries ✕/← plus an A (arm/pause
+    # all) and a # (dismiss every countdown) chip
+    bubble.start_timer('Meditation')
+    bubble.start_timer('Reading')
+    bubble.auto_state_provider = lambda h: (
+        True if h in ('Meditation', 'Reading') else None)
+    badges = bubble.core.badge_rects()
+    check('core shows ✕/← with 2+ timers',
+          badges['x'] is not None and badges['back'] is not None)
+    check('core A chip appears when 2+ running timers are auto-mapped',
+          badges['auto'] is not None and badges['auto_on'] is True)
+    check('core # chip hidden until 2+ countdowns pend',
+          badges['count'] is None)
+    bubble.request_auto_stop('Meditation')
+    bubble.request_auto_stop('Reading')
+    badges = bubble.core.badge_rects()
+    check('core # chip appears when 2+ countdowns pend',
+          badges['count'] is not None)
+    all_toggled = []
+    bubble.auto_toggle_all = lambda: all_toggled.append('all')
+    bubble.toggle_auto_all()
+    bubble.cancel_all_pending_stops()
+    bubble.auto_toggle_all = None
+    check('core A chip routes to the app callback', all_toggled == ['all'])
+    check('core # chip dismisses every countdown',
+          not bubble.pending_auto_stops
+          and 'Meditation' in bubble.timers
+          and 'Reading' in bubble.timers)
+    bubble.cancel_timer('Meditation', flash=False)
+    bubble.cancel_timer('Reading', flash=False)
+    bubble.auto_state_provider = None
+
     # drain the queue like the phone so section [3] starts from the
     # same clean state the original flow had (pending/flash squares
     # are deliberately kept out of the black hole)
@@ -435,13 +501,13 @@ def main() -> int:
           sq._x_rect is not None and sq._back_rect is not None
           and sq._edit_rect is not None)
     check('core hides its chips with a single timer',
-          bubble.core.badge_rects() == (None, None))
+          all(r is None for r in bubble.core.badge_rects().values()))
     other = bubble.squares[1]
     bubble.on_square_clicked(other)                   # second timer
     names = ('Meditation', other.habit_name)
-    xr, br = bubble.core.badge_rects()
+    badges = bubble.core.badge_rects()
     check('core shows ✕ + ← chips with 2+ timers',
-          xr is not None and br is not None)
+          badges['x'] is not None and badges['back'] is not None)
     before = [bubble.elapsed_for(n) for n in names]
     bubble.backdate_all_timers(1)
     check('core ← backdates every running timer',
@@ -930,6 +996,70 @@ def main() -> int:
     ctrl._tick()
     check('real window (re)activation still re-arms the press rule',
           'Meditation' not in running)
+
+    # ── the A chip: pause/arm auto per habit ───────────────────────────
+    print('[8c] auto toggle (A chip): pause, arm, adopt manual timers')
+    import auto_detect as _ad_mod
+    _cfg_dir = tempfile.mkdtemp(prefix='ad-cfg-')
+    _real_cfg_file, _real_cfg_dir = _ad_mod.CONFIG_FILE, _ad_mod.CONFIG_DIR
+    _ad_mod.CONFIG_FILE = os.path.join(_cfg_dir, 'auto_detect.json')
+    _ad_mod.CONFIG_DIR = _cfg_dir
+
+    # pause: a focused window + real press must NOT auto-start anymore
+    # (press dated NOW: it must postdate the v3 block's auto-stop)
+    ctrl.set_auto_enabled('Meditation', False)
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic()
+    ctrl._input.last_activity = time.monotonic()
+    ctrl._tick()
+    check('paused auto never auto-starts', 'Meditation' not in running)
+
+    # arm again: the same conditions now start it
+    ctrl.set_auto_enabled('Meditation', True)
+    ctrl._tick()
+    check('armed auto auto-starts again', 'Meditation' in running)
+
+    # pause while WE auto-started it: leaving must NOT stop the session
+    ctrl.set_auto_enabled('Meditation', False)
+    ctrl._backend.active_class = 'browser'
+    ctrl._backend.focus.update('browser', False, 'web')
+    ctrl._tick()
+    check('paused auto never auto-stops (session survives leaving)',
+          'Meditation' in running)
+
+    # arm on a running MANUAL session while AWAY from the window: the
+    # session survives until the window is focused, then it is ours
+    ctrl.set_auto_enabled('Meditation', True)
+    check('arming a manual session waits for the window',
+          'Meditation' in ctrl._adopt_pending)
+    ctrl._tick()
+    check('armed manual session survives while away from the window',
+          'Meditation' in running)
+    ctrl._backend.active_class = 'code'
+    ctrl._backend.active_caption = 'main.py — code'
+    ctrl._backend.focus.update('code', False, 'main.py — code')
+    ctrl._input.last_activity = time.monotonic()
+    ctrl._tick()
+    check('focusing the window adopts the manual session as auto',
+          'Meditation' in ctrl._auto_started)
+    ctrl._backend.active_class = 'browser'
+    ctrl._backend.focus.update('browser', False, 'web')
+    ctrl._tick()
+    check('leaving after adoption auto-stops', 'Meditation' not in running)
+
+    # pause state persists to the config json
+    ctrl.set_auto_enabled('Meditation', False)
+    with open(_ad_mod.CONFIG_FILE) as f:
+        saved_cfg = json.load(f)
+    check('paused habits persist to auto_detect.json',
+          saved_cfg.get('auto_disabled') == ['Meditation'])
+    ctrl.set_auto_enabled('Meditation', True)
+    _ad_mod.CONFIG_FILE, _ad_mod.CONFIG_DIR = _real_cfg_file, _real_cfg_dir
+    # restore the code-focused window the next block (idle-countdown
+    # survival) starts from
+    ctrl._backend.active_class = 'code'
+    ctrl._backend.active_caption = '● main.py — code'
+    ctrl._backend.focus.update('code', False, '● main.py — code')
 
     if HAVE_QTDBUS:
         import types

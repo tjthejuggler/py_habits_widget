@@ -644,6 +644,14 @@ class AutoDetectController(QObject):
         self._auto_started = set()   # habits whose timer WE started
         self._auto_stopped_at = {}   # habit → when WE requested the stop
         self._suppress = set()       # manual stop → no restart until unfocus
+        # habits whose mapping is PAUSED via the square's A chip: auto
+        # neither starts nor stops their timer (a running one — even one
+        # WE started — simply becomes manual and keeps running)
+        self._auto_disabled = set()
+        # running MANUAL timers to adopt as ours the moment their mapped
+        # window is (or next becomes) focused — arming auto on a manual
+        # timer must not stop it before the user even enters the window
+        self._adopt_pending = set()
         self._backend = None
         self._input = InputActivityMonitor()
         self._tick_timer = QTimer(self)
@@ -688,6 +696,41 @@ class AutoDetectController(QObject):
         """The habit's MappingRule, or None when it has none."""
         return self._mappings.get(habit)
 
+    def auto_enabled(self, habit):
+        """
+        True when the habit has a mapping AND its A-chip toggle is
+        armed (auto starts and stops its timer). False when paused;
+        unmapped habits have no toggle state at all.
+        """
+        return habit in self._mappings and habit not in self._auto_disabled
+
+    def set_auto_enabled(self, habit, enabled):
+        """
+        The square's A chip: pause/arm auto for one habit WITHOUT
+        touching its mapping.
+
+        Pausing: a timer auto started keeps running — it simply becomes
+        manual, so leaving the window no longer stops it.
+        Arming: a running MANUAL timer is adopted as ours the moment
+        its window is (or next becomes) focused, so auto stops it
+        again when the user leaves — switching a manual session over
+        to auto must not kill it before the user even enters the
+        program.
+        """
+        if habit not in self._mappings:
+            return
+        if enabled:
+            self._auto_disabled.discard(habit)
+            self._suppress.discard(habit)
+            if self._is_running(habit):
+                self._adopt_pending.add(habit)
+        else:
+            self._auto_disabled.add(habit)
+            self._auto_started.discard(habit)
+            self._adopt_pending.discard(habit)
+            self._suppress.discard(habit)
+        self._save_config()
+
     def mapping_class_for(self, habit):
         """Just the mapped window class ('' when unmapped) — picker helper."""
         rule = self._mappings.get(habit)
@@ -727,12 +770,15 @@ class AutoDetectController(QObject):
             return
         self._mappings[habit] = rule
         self._suppress.discard(habit)
+        self._auto_disabled.discard(habit)   # a fresh mapping starts armed
         self._save_config()
 
     def clear_mapping(self, habit):
         if self._mappings.pop(habit, None) is not None:
             # a timer we auto-started keeps running, but becomes manual
             self._auto_started.discard(habit)
+            self._auto_disabled.discard(habit)
+            self._adopt_pending.discard(habit)
             self._save_config()
 
     def _load_config(self):
@@ -749,6 +795,11 @@ class AutoDetectController(QObject):
             countdown = data.get('countdown_seconds')
             if isinstance(countdown, (int, float)) and countdown > 0:
                 self._countdown_seconds = int(countdown)
+            paused = data.get('auto_disabled')
+            if isinstance(paused, list):
+                # only habits that still have a mapping stay paused
+                self._auto_disabled = {str(h) for h in paused
+                                       if str(h) in self._mappings}
         except (OSError, ValueError):
             pass
 
@@ -758,6 +809,7 @@ class AutoDetectController(QObject):
             with open(CONFIG_FILE + '.tmp', 'w') as f:
                 json.dump({'idle_seconds': self._idle_seconds,
                            'countdown_seconds': self._countdown_seconds,
+                           'auto_disabled': sorted(self._auto_disabled),
                            'mappings': {h: r.to_json()
                                         for h, r in self._mappings.items()}},
                       f, indent=1)
@@ -819,6 +871,7 @@ class AutoDetectController(QObject):
         """
         if not started:
             self._auto_started.discard(habit)
+            self._adopt_pending.discard(habit)
             if habit in self._mappings:
                 self._suppress.add(habit)
 
@@ -841,11 +894,22 @@ class AutoDetectController(QObject):
         known = self._habits()
         caption = getattr(self._backend, 'active_caption', '') or ''
         for habit, mapped in list(self._mappings.items()):
-            if habit not in known:
+            if habit not in known or habit in self._auto_disabled:
                 continue
             focused = focused_ok and mapped.matches(cls, caption)
             if not focused:
                 self._suppress.discard(habit)   # left the window: re-arm
+            if habit in self._adopt_pending:
+                # arming auto on a running manual timer: adopt it as
+                # ours once its window is focused — no press demanded,
+                # the user asked for the takeover explicitly. A timer
+                # that ended meanwhile leaves nothing to adopt.
+                if not self._is_running(habit):
+                    self._adopt_pending.discard(habit)
+                elif focused:
+                    self._adopt_pending.discard(habit)
+                    self._auto_started.add(habit)
+                    self._auto_stopped_at.pop(habit, None)
             if habit in self._auto_started:
                 if not focused or not user_active:
                     self._auto_started.discard(habit)

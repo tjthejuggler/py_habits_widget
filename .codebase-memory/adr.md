@@ -1,15 +1,17 @@
-# ADR: Auto-resume requires a press after the auto-stop (resumed gate)
+# ADR: Core-level A/# chips and enlarged running geometry
 
-**Date:** 2026-08-24 (follow-up to the v3 caption-race ADR)
-**Status:** Accepted
+Date: 2026-08-24 (follow-up to the A-chip ADR)
+Status: Accepted
 
 ## Context
-After fixing the caption race, the user reported the visible idle-countdown vanished on mere mouse movement before it could be clicked. Cause: `user_active` in `AutoDetectController._tick` is refreshed by ANY evdev input (movement included), and with `interacted` no longer being reset by caption churn, the start branch re-fired `on_start` → `cancel_pending_stop` on hover alone — both while the countdown was pending and right after it expired.
+With per-habit A chips added, running squares (60 px body) and the 56 px center circle became cluttered. The core already had all-timers ✕/← chips; the same aggregation was needed for auto toggles and countdown dismissal.
 
 ## Decision
-`_tick()` stamps `_auto_stopped_at[habit] = time.monotonic()` whenever the controller requests a stop, and the start branch requires `resumed`: `last_press > _auto_stopped_at.get(habit, 0)` (always True in degraded no-input mode). The stamp is popped on successful restart. Combined with `interacted` (press after the last focus change), auto-start/resume now fires only on an actual key/button press in the mapped window — never on hover or movement. Movement still keeps a RUNNING timer alive (idle-stop rule unchanged).
+- Geometry: RUN_GROW 1.30 → 1.45 (running body 60 → 67 px), BUBBLE_D 56 → 64, CORE_PAD 14 → 18 (CORE_D 100). All layout math (REST_R, TUCK_R, spread radius, window size) derives from these constants, so a constant bump scales the whole ring coherently.
+- `BubbleCore.badge_rects()` returns a dict: `x`/`back` (2+ timers, unchanged), `auto` + `auto_on` (2+ running timers are auto-mapped; green only while ALL armed), `count` (2+ pending auto-stop countdowns; red countdown styling with a `#` glyph, upper-left rim). The container's mousePressEvent dispatches all four chips through one (key, action) table.
+- Core A click → `PcBubbleApp.toggle_auto_all()`: flips every running mapped habit to the opposite of "all armed"; pausing also cancels their pending countdowns. Core # click → `BubbleWidget.cancel_all_pending_stops()`: dismisses every countdown, sessions keep running. Core repaints are wired into request/cancel pending-stop and refresh_auto_states.
 
 ## Consequences
-- The countdown survives cursor movement; it is dismissed only by a real press in the mapped window (session continues) or by clicking the chip (session continues, user-owned) or expiry (session finalized retroactively).
-- After countdown expiry, a new session starts only on the next real press, not on movement.
-- Smoke-test section [8] covers: idle stop fires → movement does not restart → press resumes → leaving still stops.
+- One-click bulk control mirrors the ✕ (discard all) / ← (backdate all) precedent; per-habit chips remain the granular path.
+- badge_rects' tuple→dict change is internal (two call sites, both updated; smoke test updated accordingly).
+- Smoke-test sections [2b]/[3b] cover chip visibility conditions, routing, and the bulk actions.
