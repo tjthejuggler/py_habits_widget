@@ -384,10 +384,11 @@ def main() -> int:
     sq = bubble.squares[0]
     sq.set_auto_state(True)
     sq._render_body()
-    check('A chip renders middle-right when the habit has auto',
+    check('idle A chip rides the outer rim, middle-right',
           sq._auto_rect is not None
           and abs(sq._auto_rect.center().y() - sq.height() // 2) <= 1
-          and sq._auto_rect.center().x() > sq.width() // 2)
+          and sq._auto_rect.center().x() > sq.width() // 2
+          and sq._auto_rect.right() == sq.width() - 1)
 
     # running square: the A chip matches the ✕ / ✎ ornaments — same
     # size, their exact x, vertically centered between the two of them
@@ -456,28 +457,30 @@ def main() -> int:
     # ── ring layout + backdate (right-click menu) ──────────────────────
     print('[3] ring layout + backdate')
     from pc_bubble_widget import (REST_R, TUCK_R, SQUARE_D,
-                                  SQUARE_D_RUN_W, RUN_GAP)
+                                  SQUARE_D_RUN_W, RUN_GAP, run_radius,
+                                  window_side)
 
     bubble._near = False
     bubble._apply_layout_now()
     check('idle squares tuck in when mouse away',
           all(abs(s._radius - TUCK_R) < 0.5 for s in bubble.squares))
-    check('window sized to spread ring (running squares are the big ones)',
-          bubble.width() == 2 * (bubble._spread_r + RUN_GAP
-                                 + SQUARE_D_RUN_W // 2) + 8)
+    check('window sized to spread ring / grown-circle running squares',
+          bubble.width() == window_side(bubble._spread_r))
 
     bubble.on_square_clicked(bubble.squares[0])       # start Meditation
     bubble._apply_layout_now()
-    check('running square stays prominent, a touch further out',
-          abs(bubble.squares[0]._radius - (REST_R + RUN_GAP)) < 0.5)
+    check('running square sits a sliver off the circle rim',
+          abs(bubble.squares[0]._radius
+              - run_radius(1, bubble.squares[0]._angle)) < 0.5)
     check('idle squares stay tucked',
           all(abs(s._radius - TUCK_R) < 0.5 for s in bubble.squares[1:]))
 
     bubble._near = True
     bubble._apply_layout_now()
-    check('mouse near spreads every square out',
-          all(abs(s._radius - (bubble._spread_r
-                               + (RUN_GAP if s.running else 0))) < 0.5
+    check('mouse near spreads every square out (running: never under the rim)',
+          all(abs(s._radius - (max(bubble._spread_r + RUN_GAP,
+                                   run_radius(1, s._angle))
+                               if s.running else bubble._spread_r)) < 0.5
               for s in bubble.squares))
     bubble._near = False
 
@@ -508,6 +511,10 @@ def main() -> int:
     badges = bubble.core.badge_rects()
     check('core shows ✕ + ← chips with 2+ timers',
           badges['x'] is not None and badges['back'] is not None)
+    bubble._apply_layout_now()
+    check('with 2+ timers every running square clears the grown rim',
+          all(abs(s._radius - run_radius(2, s._angle)) < 0.5
+              for s in bubble.squares if s.running))
     before = [bubble.elapsed_for(n) for n in names]
     bubble.backdate_all_timers(1)
     check('core ← backdates every running timer',

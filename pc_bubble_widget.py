@@ -108,9 +108,10 @@ BADGE_D = 20           # ✕ / ← chip side (px)
 COUNTDOWN_W, COUNTDOWN_H = 26, 20   # countdown chip box
 BADGE_STICK = 5        # how far chips stick out past the body corner
 BADGE_RADIUS = 6       # chip corner rounding (matches the square body)
-RUN_GAP = 10           # extra bubble↔square distance while its timer runs
+RUN_GAP = 10           # extra ring distance for a running square while spread
 REST_GAP = 4           # bubble↔square gap at rest — just a sliver
-REST_R = BUBBLE_D // 2 + REST_GAP + SQUARE_D // 2   # base rest ring; running squares sit RUN_GAP further out
+RUN_SLIVER = 4         # circle-rim ↔ running-square gap — just a sliver
+REST_R = BUBBLE_D // 2 + REST_GAP + SQUARE_D // 2   # base rest ring (indicator squares)
 TUCK_R = BUBBLE_D // 2 + SQUARE_D // 2 - 26         # idle: mostly BEHIND the bubble
 SPREAD_PAD = 10        # ring spacing per square when spread out for clicking
 CORE_PAD = 18          # margin around the circle for its all-timers chips
@@ -130,6 +131,44 @@ def core_bubble_d(n_timers: int) -> int:
     """
     return BUBBLE_D_MULTI if n_timers >= 2 else BUBBLE_D
 
+
+def run_radius(n_timers: int, angle: float = math.pi / 4) -> float:
+    """
+    Ring radius for a RUNNING square at ring position `angle`: the
+    circle's rim nearly touches the square's NEAREST point — just a
+    sliver of gap, never an overlap, at any angle and however many
+    timers are going. Squares stay axis-aligned, so near cardinal
+    angles the near EDGE faces the circle, but at diagonal angles
+    it's the near CORNER — which reaches h·(√2 − 1) closer for the
+    same radius — so the orbit widens with the diagonal to keep the
+    identical sliver everywhere. The default angle is the 45° worst
+    case, which window sizing uses for headroom.
+    """
+    rim = core_bubble_d(n_timers) / 2
+    gap = rim + RUN_SLIVER            # the rim may come this close, no nearer
+    h = SQUARE_D_RUN / 2
+    u, v = abs(math.cos(angle)), abs(math.sin(angle))
+    if u < v:
+        u, v = v, u                   # u = radial component, v = along-rim
+    # corner regime: both axes clear the body — nearest point is the
+    # near corner; solve (R·u − h)² + (R·v − h)² = gap² for R
+    r_corner = h * (u + v) + math.sqrt(
+        max(0.0, gap * gap - h * h * (2 - (u + v) * (u + v))))
+    if r_corner * v > h:
+        return r_corner               # diagonal-ish: the corner faces out
+    return (gap + h) / u              # cardinal-ish: the near edge faces out
+
+
+def window_side(spread_r: int) -> int:
+    """
+    Widget window side for a given spread radius: it must cover the
+    worst case the window can see at runtime (it can't resize then —
+    Wayland): the spread ring plus a running square's nudge, or a
+    running square orbiting the fully-grown circle.
+    """
+    reach = max(spread_r + RUN_GAP, run_radius(2)) + SQUARE_D_RUN_W // 2
+    return 2 * int(math.ceil(reach)) + 8
+
 BG_COLOR = QColor(24, 24, 28, 225)
 BORDER_IDLE = QColor(90, 90, 100)
 BORDER_RUN = QColor(82, 196, 26)      # green ring while a timer runs
@@ -141,6 +180,7 @@ CANCEL_RED = QColor(232, 72, 72)       # ✕ strokes + countdown border
 OVERLAY_BG = QColor(12, 12, 14, 235)   # countdown box / ✕ button fill
 AUTO_ON = QColor(82, 196, 26)          # A chip: auto-detect armed
 AUTO_OFF = QColor(130, 130, 138)       # A chip: auto-detect paused
+AUTO_IDLE_ALPHA = 0.7                  # idle A chip: slightly transparent until its timer runs
 
 # Ack-poll cadence: 1 s while events are queued (the phone long-polls the
 # bridge, so its ack usually lands ~1 s after the timer stops), 30 s when
@@ -605,16 +645,22 @@ class HabitSquare(QWidget):
         # the corner ornaments; while running it shares their exact x
         # (sticking out past the right edge) and sits vertically
         # centered between the ✕ (top-right) and ✎ (bottom-right).
-        # Idle squares keep it just inside the body. Drawn on idle AND
-        # running squares alike: a manual session can be armed before
-        # entering the program, an auto session paused to outlive it
+        # Idle squares park it flush on the body's outer rim and paint
+        # it slightly transparent — it recedes until its timer runs.
+        # Drawn on idle AND running squares alike: a manual session can
+        # be armed before entering the program, an auto session paused
+        # to outlive it
         self._auto_rect = None
         if self.auto_on is not None:
             ax = (bx + bd - BADGE_D + BADGE_STICK) if self.running \
-                else (bx + bd - BADGE_D - 2)
+                else (d - BADGE_D)
             ar = QRect(ax, bx + bd // 2 - BADGE_D // 2, BADGE_D, BADGE_D)
             self._auto_rect = ar
+            if not self.running:
+                p.setOpacity(AUTO_IDLE_ALPHA)
             draw_auto_badge(p, ar, self.auto_on)
+            if not self.running:
+                p.setOpacity(1.0)
 
         # sync dot: inside the body's top-right, clear of the ✕ chip
         dot_x = (bx + bd - 26) if self.running else (d - 12)
@@ -702,7 +748,7 @@ class BubbleWidget(QWidget):
         self._config_sig = None          # (name, icon, minutes_primary) tuple
         self._spread_r = REST_R           # spread ring radius (per habit count)
         self._near = False                # mouse inside the approach zone?
-        self.window_d = 2 * (REST_R + RUN_GAP + SQUARE_D_RUN_W // 2) + 8
+        self.window_d = window_side(REST_R)
         self.setFixedSize(self.window_d, self.window_d)
         # the center circle as a child widget: painted ABOVE the squares
         # so tucked ones collapse behind it (black-hole). Transparent for
@@ -795,7 +841,7 @@ class BubbleWidget(QWidget):
         # squares — they are the big ones); the window grows to match
         self._spread_r = (max(REST_R, int(math.ceil(
             n * (SQUARE_D_RUN_W + SPREAD_PAD) / (2 * math.pi)))) if n else REST_R)
-        new_d = 2 * (self._spread_r + RUN_GAP + SQUARE_D_RUN_W // 2) + 8
+        new_d = window_side(self._spread_r)
         if new_d != self.window_d:
             self.window_d = new_d
             self.setFixedSize(new_d, new_d)
@@ -846,15 +892,23 @@ class BubbleWidget(QWidget):
         out at rest radius so they stay prominent, and an approaching
         mouse spreads the whole ring out so every square is easy to click.
         """
+        if sq.running:
+            # a running square tracks the circle — which grows once 2+
+            # timers run — sitting just clear of its rim AT ITS OWN RING
+            # ANGLE: at diagonal angles an axis-aligned square faces the
+            # circle with a CORNER, so it needs a wider orbit to keep
+            # the same sliver of gap (never an overlap); hovered or
+            # not, a running square never tucks back under the rim
+            r = run_radius(len(self.timers), sq._angle)
+            if self._near:
+                # spread for clicking, but never closer than the rim
+                return max(float(self._spread_r) + RUN_GAP, r)
+            return r
         if self._near:
-            base = float(self._spread_r)
-        else:
-            has_indicator = (sq.running or sq.pending > 0
-                             or time.time() < sq.acked_flash_until)
-            base = float(REST_R if has_indicator else TUCK_R)
-        # a running square also keeps a little extra distance from the
-        # circle — its chips stick out, and it stays clear of the core's
-        return base + RUN_GAP if sq.running else base
+            return float(self._spread_r)
+        has_indicator = (sq.pending > 0
+                         or time.time() < sq.acked_flash_until)
+        return float(REST_R if has_indicator else TUCK_R)
 
     def _place_square(self, sq: HabitSquare):
         c = self._center()
@@ -1690,7 +1744,7 @@ class BubbleCore(QWidget):
         if len(win.timers) < 2:
             return out
         d = core_bubble_d(len(win.timers))
-        k = int((d / 2 - 4) * 0.7071)   # chips sit on the (enlarged) rim
+        k = int((d / 2 + 4) * 0.7071)   # chips pushed out past the (enlarged) rim
         c = CORE_D // 2
         half = CORE_BADGE_D // 2
         out['x'] = QRect(c + k - half, c - k - half,

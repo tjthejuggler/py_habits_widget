@@ -1,63 +1,23 @@
-# ADR: Auto-detect press gating uses kernel evdev timestamps, not read-time
+# ADR: Angle-aware running-square orbit (pc_bubble_widget ring layout)
 
-**Date:** 2026-08-25
-**Status:** Accepted (supersedes the read-time stamping introduced in a817606f)
+Date: 2026-08-25
+Status: Accepted
 
 ## Context
-The auto-detect state machine (`AutoDetectController._tick`) only auto-starts a
-habit timer when a real key/button press landed INSIDE the mapped window AFTER
-it became active: `interacted = last_press > focus.changed_at`. Two independent
-delivery paths feed that comparison:
-
-- `InputActivityMonitor._loop` (daemon thread): reads /dev/input/event*.
-- `_FocusTracker.changed_at` (Qt main thread): stamped when KWin's activation
-  DBus signal (windowActivated → force re-arm) is processed.
-
-Both timestamps used to be `time.monotonic()` taken *when each thread got
-around to processing its event*. The press that RAISES the mapped window
-(taskbar click, alt-tab Tab keydown, title-bar click) travels BOTH paths at
-once, so which stamp landed first was a pure GIL/scheduler race. Whenever the
-Qt thread processed the activation first, the raising press compared as
-"newer than the focus change" → `interacted` passed → the timer auto-started
-on the next 1-second tick from merely toggling to the window (and mouse
-movement kept `user_active` true, so "window just open" also felt triggering).
+The PC bubble widget's center circle grows from 64 px to 80 px (BUBBLE_D_MULTI) once 2+ timers run. Running habit squares are larger (SQUARE_D_RUN 67 px) axis-aligned widgets placed on a ring at fixed per-square angles (radians(90 − i·360/n)). Users reported the grown circle covering the running squares. A first fix (radius = rim + 4 + half-side) only guaranteed clearance at the square's near EDGE midpoint, i.e. at cardinal ring angles; at diagonal angles the square's near CORNER faces the circle and reaches half-side·(√2 − 1) ≈ 14 px closer, leaving ~10 px of overlap under the grown rim.
 
 ## Decision
-Stamp `last_press` (and `last_activity`) with the **kernel event timestamp**
-from the evdev `timeval` (first two fields of `input_event`). `_buffer_has_press()`
-was replaced by `_buffer_times()` returning `(last_event_ts, last_press_ts)`.
+`run_radius(n_timers, angle)` computes, per square and per timer count, the ring radius at which the square's NEAREST point to the circle center sits exactly RUN_SLIVER (4 px) beyond the actual rim (core_bubble_d(n)/2):
 
-**Critical detail discovered by live measurement on this machine:** evdev
-timestamps are NOT natively CLOCK_MONOTONIC — the kernel stamps input events
-with CLOCK_REALTIME (wall clock) by default (verified: 1566/1566 live events
-had timestamps ahead of `time.monotonic()`). Comparing wall-clock presses
-against monotonic `changed_at` would make `interacted` always true. Therefore
-`InputActivityMonitor._scan_devices` switches every opened fd to
-CLOCK_MONOTONIC via `EVIOCSCLOCKID` (`0x400445a0` = `_IOW('E', 0xa0, int)`
-per this system's linux/input.h — note the nr is 0xa0 here, older references
-say 0x64). As a safety net, `_loop` performs a one-time clock-domain check
-(first parseable timestamp must be within 5 s of `time.monotonic()`); if the
-domain doesn't match (ioctl unsupported), it falls back to the old read-time
-stamping rather than comparing across clocks.
+- Corner regime (both direction cosines clear the half-side): solve (R·u − h)² + (R·v − h)² = gap² → R = h·(u+v) + √(gap² − h²(2 − (u+v)²)).
+- Edge regime (weaker axis projects inside the body): R = (gap + h)/u.
+- Regime selected by whether the corner solution's weaker-axis extent exceeds h; the two regimes meet continuously (empty "neither" band).
+- Default angle π/4 is the worst case, used by window_side() for window headroom (the window cannot resize at runtime on Wayland).
 
-Why kernel timestamps make the rule race-free by construction: the kernel
-stamps the raising press *before* KWin's libinput can read it, and
-`focus.changed_at` is stamped only after KWin processed the activation and
-DBus relayed it to us, so `press_ts <= changed_at` always holds for the
-raising press. A genuine press inside the window (≥ human reaction time
-later) still satisfies `press_ts > changed_at`.
+`_target_radius` uses this per-square radius at rest, and max(spread_r + RUN_GAP, run_radius) when hovered so a running square never tucks back under the rim. Idle/indicator squares keep the original TUCK_R/REST_R behaviour (black-hole tuck behind the circle is intentional for them).
 
 ## Consequences
-- Alt-tab / taskbar / title-bar toggling to a mapped window can never
-  auto-start its timer; only typing or clicking inside it can.
-- The same guarantee strengthens `resumed` (post-idle-stop restart) and the
-  manual-stop suppress (`_auto_stopped_at`), which compare against
-  `last_press`.
-- Known limitation (unchanged): evdev is global — a press on a non-window
-  surface (panel, krunner) while the mapped window stays focused still counts.
-  Wayland security prevents per-window input attribution without compositor
-  support.
-- Smoke test encodes the race: kernel-ts extraction checks, the "taskbar
-  click / alt-tab raise does NOT auto-start" check uses a raising press
-  stamped 20 ms before the activation, and a wall-clock-domain device
-  triggers the read-time fallback.
+- Constant 4.00 px rim-to-square clearance at every ring angle and both circle sizes (verified numerically 0–90° in 15° steps; smoke test: "with 2+ timers every running square clears the grown rim").
+- The ring is no longer a perfect circle for running squares: diagonal squares orbit wider (91.4 px vs 77.5 px cardinal, 2+ timers) — every square individually "just clears" the circle.
+- Window grows to the 45° worst case (270 px for small habit counts; dominated by the spread ring for n ≥ 6 habits).
+- Geometry lives in pc_bubble_widget.py: run_radius(), window_side(), _target_radius(); constants RUN_SLIVER, RUN_GAP.

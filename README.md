@@ -805,3 +805,67 @@ passes. Smoke-test `[8]` encodes the race (raising press stamped
 20 ms before the activation) plus kernel-timestamp extraction checks,
 and `[9]` covers the wall-clock fallback; decision recorded as an ADR
 in the code graph.
+
+## PC Bubble Widget — Running Squares Clear the Grown Circle; Core Chips Pushed Out (2026-08-25)
+
+Two ring-geometry tweaks in `pc_bubble_widget.py`:
+
+1. **Running squares now sit a sliver off the circle's rim.** The
+   center circle grows to `BUBBLE_D_MULTI` (80 px) once 2+ timers run,
+   but running squares kept the old `REST_R + RUN_GAP` radius (69) —
+   their near edge landed at 35.5 px from the center, i.e. 4.5 px
+   *under* the grown rim: the circle visibly overlapped them. The new
+   `run_radius(n_timers)` helper derives the running radius from the
+   *actual* circle size (`core_bubble_d(n)/2 + RUN_SLIVER(4) +
+   SQUARE_D_RUN/2`), so the rim nearly touches the square's near edge
+   with a constant 4 px sliver — 69.5 with one timer, 77.5 with 2+.
+   The 60 Hz easing in `_anim_step` consults `_target_radius` live, so
+   squares glide out/in automatically as the 2nd timer starts and the
+   circle grows. The transparent window is sized by the new
+   `window_side(spread_r)` helper (worst case: spread ring + running
+   nudge vs. a running square orbiting the fully-grown circle — the
+   window cannot resize at runtime on Wayland), 224 → 242 px for small
+   habit counts.
+2. **The circle's all-timers chips (✕ / A / ← / #) moved radially
+   outward.** `badge_rects()` placed them 4 px inside the rim
+   (`k = (d/2 - 4)·0.7071` = 25); they now sit pushed past it
+   (`k = (d/2 + 4)·0.7071` = 31): ✕ up+right, A right, ← down+left,
+   # up+left — each shifted 6 px along its outward direction, chip
+   centers straddling the enlarged rim. Painting and hit-testing share
+   `badge_rects()`, so both stay in sync.
+
+Smoke-test section `[3]` updated to the new formulas (running radius
+`run_radius(1)`, window `window_side(spread_r)`); all checks pass.
+
+### Follow-up (same day): idle A chip rides the rim, slightly transparent
+
+On a square whose timer is NOT running, the A (auto-detect) chip used
+to sit 2 px inside the body's right edge at full opacity. It now parks
+flush on the body's outer rim (`d - BADGE_D`, hanging over the border
+the way it sticks out past the edge while running) and is painted at
+`AUTO_IDLE_ALPHA` (0.7) — the chip visually recedes until its timer
+starts, then snaps to full opacity in its running spot. Hit rect
+follows the paint rect as always; smoke test tightened to pin the
+flush position.
+
+### Follow-up (same day): diagonal squares still hid under the circle — angle-aware orbit
+
+The first cut guaranteed the 4 px sliver only at a square's near EDGE
+(cardinal ring angles). But squares are axis-aligned widgets: at
+diagonal angles it's the square's near CORNER that faces the circle,
+and a corner reaches h·(√2 − 1) ≈ 14 px closer at the same ring radius
+— with 2+ timers those squares still sat ~10 px under the grown rim.
+`run_radius(n_timers, angle)` now solves, per square and per timer
+count, for the radius whose NEAREST point (corner or edge, whichever
+faces out at that angle) sits exactly `RUN_SLIVER` beyond the rim:
+corner regime `(R·u − h)² + (R·v − h)² = gap²`, edge regime
+`R = (gap + h)/u`, selected by whether the corner formula's weaker
+axis clears the body (the two regimes meet continuously). Result: a
+constant 4.00 px clearance at every angle — cardinal squares keep the
+77.5 px orbit, 45° squares widen to 91.4 px with the grown circle
+(83.4 px single-timer). Hovering can no longer tuck a running square
+back under the rim either (`max(spread + RUN_GAP, run_radius)`), and
+`window_side` grows to the 45° worst case (270 px for small habit
+counts). Verified numerically at 0–90° in 15° steps and encoded in
+the smoke test (`with 2+ timers every running square clears the grown
+rim`); decision recorded as an ADR in the code graph.
