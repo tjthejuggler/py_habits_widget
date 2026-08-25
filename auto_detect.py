@@ -60,6 +60,7 @@ CONFIG_DIR = os.path.expanduser('~/.config/pc_bubble_widget')
 CONFIG_FILE = os.path.join(CONFIG_DIR, 'auto_detect.json')
 IDLE_SECONDS_DEFAULT = 5
 COUNTDOWN_SECONDS_DEFAULT = 30
+MANUAL_STOP_SUPPRESS_S = 5   # manual stop: auto re-arms once this much time passed
 
 DBUS_SERVICE = 'org.pyhabits.AutoDetect'
 DBUS_PATH = '/AutoDetect'
@@ -617,7 +618,10 @@ class AutoDetectController(QObject):
 
     Timers the controller started itself it also stops itself; timers
     the user started manually are never auto-stopped. A manual stop
-    suppresses auto-start until the target window loses focus once.
+    only suppresses auto-start briefly — until the window it happened
+    in loses focus (ANY real window switch counts, even to another
+    window of the same app/class) or MANUAL_STOP_SUPPRESS_S passes;
+    the square's A chip is the lasting opt-out.
     """
 
     TICK_MS = 1000
@@ -643,7 +647,12 @@ class AutoDetectController(QObject):
         self._countdown_seconds = COUNTDOWN_SECONDS_DEFAULT
         self._auto_started = set()   # habits whose timer WE started
         self._auto_stopped_at = {}   # habit → when WE requested the stop
-        self._suppress = set()       # manual stop → no restart until unfocus
+        # manual stop → (stop_time, focus.changed_at then): lifted by a
+        # REAL window switch (any activation — even another window of
+        # the same class), by leaving the mapped windows entirely, or
+        # by MANUAL_STOP_SUPPRESS_S elapsing (a fresh press then
+        # re-starts it)
+        self._suppress = {}
         # habits whose mapping is PAUSED via the square's A chip: auto
         # neither starts nor stops their timer (a running one — even one
         # WE started — simply becomes manual and keeps running)
@@ -721,14 +730,14 @@ class AutoDetectController(QObject):
             return
         if enabled:
             self._auto_disabled.discard(habit)
-            self._suppress.discard(habit)
+            self._suppress.pop(habit, None)
             if self._is_running(habit):
                 self._adopt_pending.add(habit)
         else:
             self._auto_disabled.add(habit)
             self._auto_started.discard(habit)
             self._adopt_pending.discard(habit)
-            self._suppress.discard(habit)
+            self._suppress.pop(habit, None)
         self._save_config()
 
     def mapping_class_for(self, habit):
@@ -769,7 +778,7 @@ class AutoDetectController(QObject):
         if not isinstance(rule, MappingRule) or not rule.window_class:
             return
         self._mappings[habit] = rule
-        self._suppress.discard(habit)
+        self._suppress.pop(habit, None)
         self._auto_disabled.discard(habit)   # a fresh mapping starts armed
         self._save_config()
 
@@ -866,14 +875,28 @@ class AutoDetectController(QObject):
     def note_manual_toggle(self, habit, started):
         """
         The user clicked the square. A manual STOP of a mapped habit
-        suppresses auto-start until the target window loses focus —
-        otherwise typing on would instantly re-start what was cancelled.
+        suppresses auto-start for a moment — otherwise typing on would
+        instantly re-start what was cancelled. The suppress lifts as
+        soon as the window the stop happened in loses focus (any real
+        window switch, even to another window of the SAME class —
+        switching projects inside the same editor must re-arm auto),
+        or after MANUAL_STOP_SUPPRESS_S.
         """
         if not started:
             self._auto_started.discard(habit)
             self._adopt_pending.discard(habit)
             if habit in self._mappings:
-                self._suppress.add(habit)
+                # (when the stop happened, focus identity then) —
+                # _tick lifts the suppress on a focus change newer
+                # than that, or once it has simply aged out
+                self._suppress[habit] = (
+                    time.monotonic(),
+                    self._backend.focus.changed_at
+                    if self._backend is not None else 0.0)
+                # the stop click itself must not count as the press
+                # that re-qualifies the window (same rule as our own
+                # auto-stops)
+                self._auto_stopped_at[habit] = time.monotonic()
 
     # ── the state machine ────────────────────────────────────────────────
 
@@ -897,8 +920,20 @@ class AutoDetectController(QObject):
             if habit not in known or habit in self._auto_disabled:
                 continue
             focused = focused_ok and mapped.matches(cls, caption)
-            if not focused:
-                self._suppress.discard(habit)   # left the window: re-arm
+            if habit in self._suppress:
+                stop_at, focus_at = self._suppress[habit]
+                if (not focused
+                        # a REAL window switch followed the manual
+                        # stop — even to another window of the SAME
+                        # class (same app, another project): that
+                        # window lost focus once, so auto re-arms
+                        or self._backend.focus.changed_at > focus_at
+                        # or the stop simply aged out: a press after
+                        # it means the user is working in the window
+                        # again and the session should be back
+                        or time.monotonic() - stop_at
+                        >= MANUAL_STOP_SUPPRESS_S):
+                    self._suppress.pop(habit, None)
             if habit in self._adopt_pending:
                 # arming auto on a running manual timer: adopt it as
                 # ours once its window is focused — no press demanded,

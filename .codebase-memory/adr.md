@@ -1,17 +1,21 @@
-# ADR: Core-level A/# chips and enlarged running geometry
+# ADR: Auto-detect manual-stop suppress semantics
 
-Date: 2026-08-24 (follow-up to the A-chip ADR)
-Status: Accepted
+**Date:** 2026-08-25
+**Status:** Accepted
 
 ## Context
-With per-habit A chips added, running squares (60 px body) and the 56 px center circle became cluttered. The core already had all-timers ✕/← chips; the same aggregation was needed for auto toggles and countdown dismissal.
+Every manual stop of a mapped habit arms a suppress in `AutoDetectController` so the still-focused window cannot instantly re-start what the user cancelled. The lift condition was class-level ("mapping no longer matches the active window"), which meant switching between windows of the SAME app (VSCode → VSCode, another project) never lifted it — auto-detect stayed dead until a different application was focused. This was reported as "auto timer doesn't work, no pattern".
 
 ## Decision
-- Geometry: RUN_GROW 1.30 → 1.45 (running body 60 → 67 px), BUBBLE_D 56 → 64, CORE_PAD 14 → 18 (CORE_D 100). All layout math (REST_R, TUCK_R, spread radius, window size) derives from these constants, so a constant bump scales the whole ring coherently.
-- `BubbleCore.badge_rects()` returns a dict: `x`/`back` (2+ timers, unchanged), `auto` + `auto_on` (2+ running timers are auto-mapped; green only while ALL armed), `count` (2+ pending auto-stop countdowns; red countdown styling with a `#` glyph, upper-left rim). The container's mousePressEvent dispatches all four chips through one (key, action) table.
-- Core A click → `PcBubbleApp.toggle_auto_all()`: flips every running mapped habit to the opposite of "all armed"; pausing also cancels their pending countdowns. Core # click → `BubbleWidget.cancel_all_pending_stops()`: dismisses every countdown, sessions keep running. Core repaints are wired into request/cancel pending-stop and refresh_auto_states.
+`_suppress` became `habit → (stop_time, focus.changed_at_at_stop)`. It lifts when ANY of:
+1. the mapping stops matching the active window (old rule, kept as fallback),
+2. a REAL window switch follows the stop — `focus.changed_at` moves past the captured value; same-class switches count, caption-only renames still do not (v3 caption-race semantics preserved),
+3. `MANUAL_STOP_SUPPRESS_S` (5 s) elapses.
+
+Additionally `note_manual_toggle` now stamps `_auto_stopped_at`, so a press must land after the stop for a restart (the stop click itself never re-qualifies the window) — mirroring the existing auto-stop `resumed` rule.
+
+The square's A chip (pause, persisted in auto_detect.json) remains the ONLY lasting opt-out; a manual stop is a temporary suppress by design.
 
 ## Consequences
-- One-click bulk control mirrors the ✕ (discard all) / ← (backdate all) precedent; per-habit chips remain the granular path.
-- badge_rects' tuple→dict change is internal (two call sites, both updated; smoke test updated accordingly).
-- Smoke-test sections [2b]/[3b] cover chip visibility conditions, routing, and the bulk actions.
+- Stop mid-typing → timer stays off for ~5 s or until a window switch; continued work in the mapped window then re-starts it (intended: active use of the mapped window = track it).
+- Regression tests live in smoke-test section [8] ("manual stop holds…", "same-class window switch… re-arms", "suppress ages out…").

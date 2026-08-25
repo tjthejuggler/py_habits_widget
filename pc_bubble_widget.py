@@ -114,11 +114,21 @@ REST_R = BUBBLE_D // 2 + REST_GAP + SQUARE_D // 2   # base rest ring; running sq
 TUCK_R = BUBBLE_D // 2 + SQUARE_D // 2 - 26         # idle: mostly BEHIND the bubble
 SPREAD_PAD = 10        # ring spacing per square when spread out for clicking
 CORE_PAD = 18          # margin around the circle for its all-timers chips
-CORE_D = BUBBLE_D + 2 * CORE_PAD   # center-circle widget side
+BUBBLE_D_MULTI = 80    # circle grows to this while 2+ timers run (chips move to its rim)
+CORE_D = BUBBLE_D_MULTI + 2 * CORE_PAD   # center-circle widget side (fits the enlarged circle)
 CORE_BADGE_D = 22      # the circle's ✕ / ← chips (act on ALL timers)
 DRAG_THRESHOLD = 8     # px before a square press becomes a whole-widget drag
 PINCH = 0.38           # black-hole: max squeeze of a tucked square's near edge
 PINCH_FADE = 0.45      # black-hole: max transparency of that near edge
+
+
+def core_bubble_d(n_timers: int) -> int:
+    """
+    Center-circle diameter: it grows while 2+ timers run so the
+    all-timers chips sit out near the rim instead of crowding the
+    middle of the circle's face.
+    """
+    return BUBBLE_D_MULTI if n_timers >= 2 else BUBBLE_D
 
 BG_COLOR = QColor(24, 24, 28, 225)
 BORDER_IDLE = QColor(90, 90, 100)
@@ -687,6 +697,8 @@ class BubbleWidget(QWidget):
         self.auto_state_provider = None   # habit -> None/True/False (A chip)
         self.auto_toggle_all = None       # core A chip -> PcBubbleApp.toggle_auto_all
         self._drag_offset = None          # type: QPoint | None
+        self._pending_core_action = None  # circle/chip click awaiting release
+        self._core_press = None           # global press pos while it pends
         self._config_sig = None          # (name, icon, minutes_primary) tuple
         self._spread_r = REST_R           # spread ring radius (per habit count)
         self._near = False                # mouse inside the approach zone?
@@ -1343,7 +1355,8 @@ class BubbleWidget(QWidget):
         if not self.rect().contains(pos):
             return None
         c = self._center()
-        if math.hypot(pos.x() - c.x(), pos.y() - c.y()) <= BUBBLE_D / 2:
+        if (math.hypot(pos.x() - c.x(), pos.y() - c.y())
+                <= core_bubble_d(len(self.timers)) / 2):
             return None          # the center circle (or a tucked square)
         for sq in self.squares:
             if sq.geometry().contains(pos):
@@ -1409,17 +1422,44 @@ class BubbleWidget(QWidget):
         # ends (motion over the window re-arms it via the self-heal)
         self._hover_set.clear()
         self._leave_timer.stop()
-        wh = self.windowHandle()
-        # Wayland only: ask the compositor to move the window. On xcb
-        # (X11 / XWayland) startSystemMove() would post _NET_WM_MOVERESIZE,
-        # which no WM honors for X11BypassWindowManagerHint windows —
-        # Qt still reports success, so the drag would silently die.
-        # There the proven manual offset drag below is the right path.
-        if (wh is not None
-                and QApplication.platformName() != 'xcb'
-                and wh.startSystemMove()):
+        if self._begin_system_move():
             self._drag_offset = None
             return
+        self._drag_offset = QCursor.pos() - self.frameGeometry().topLeft()
+
+    def _begin_system_move(self) -> bool:
+        """
+        Ask the compositor to run the interactive move itself. Wayland
+        only: on xcb (X11 / XWayland) startSystemMove() would post
+        _NET_WM_MOVERESIZE, which no WM honors for
+        X11BypassWindowManagerHint windows — Qt still reports success,
+        so the drag would silently die; there the manual offset drag is
+        the right path. Returns True if the compositor took the grab.
+        """
+        wh = self.windowHandle()
+        return (wh is not None
+                and QApplication.platformName() != 'xcb'
+                and wh.startSystemMove())
+
+    def _arm_core_action(self, action):
+        """
+        A press on the center circle (or one of its chips) only counts
+        as a click if the button comes back up without the pointer
+        wandering past DRAG_THRESHOLD — press-then-drag moves the whole
+        widget instead of stopping every timer (same click-vs-drag rule
+        the squares use). Wayland: the compositor's move grab eats the
+        release event, so there the action fires on press (the
+        historical behaviour) after handing the move to the compositor.
+        """
+        self._hide_tooltip()
+        self._hover_set.clear()
+        self._leave_timer.stop()
+        if self._begin_system_move():
+            self._drag_offset = None
+            action()
+            return
+        self._pending_core_action = action
+        self._core_press = QCursor.pos()
         self._drag_offset = QCursor.pos() - self.frameGeometry().topLeft()
 
     def mousePressEvent(self, e):
@@ -1438,14 +1478,16 @@ class BubbleWidget(QWidget):
                 ):
                     r = badges.get(key)
                     if r is not None and r.translated(core_pos).contains(e.pos()):
-                        action()
+                        self._arm_core_action(action)
                         return
             if (self.timers and math.hypot(e.pos().x() - c.x(),
                                            e.pos().y() - c.y())
-                    <= BUBBLE_D / 2):
-                # left-click on the center circle with timers running:
-                # stop (and queue) every active timer in one go
-                self.stop_all_timers()
+                    <= core_bubble_d(len(self.timers)) / 2):
+                # press on the center circle with timers running: stop
+                # (and queue) every active timer in one go — but only
+                # if it stays a click and never becomes a drag
+                # (see _arm_core_action)
+                self._arm_core_action(self.stop_all_timers)
                 return
             self.begin_widget_drag()
         elif e.button() == Qt.RightButton:
@@ -1454,6 +1496,13 @@ class BubbleWidget(QWidget):
 
     def mouseMoveEvent(self, e):
         if self._drag_offset is not None and e.buttons() & Qt.LeftButton:
+            # the press began on the circle / one of its chips: once
+            # the pointer wanders past the threshold it's a widget
+            # drag — cancel the pending click action (stop-all etc.)
+            if (self._pending_core_action is not None
+                    and (e.globalPos() - self._core_press).manhattanLength()
+                    > DRAG_THRESHOLD):
+                self._pending_core_action = None
             self.move(e.globalPos() - self._drag_offset)
             self._save_state_throttled()
             return
@@ -1463,6 +1512,13 @@ class BubbleWidget(QWidget):
             self.request_tooltip(self)
 
     def mouseReleaseEvent(self, _):
+        if self._pending_core_action is not None:
+            # the press on the circle / a chip never became a drag —
+            # it was a genuine click, fire the action now
+            action = self._pending_core_action
+            self._pending_core_action = None
+            self._core_press = None
+            action()
         self._drag_offset = None
         self._save_state()
 
@@ -1586,8 +1642,9 @@ class BubbleCore(QWidget):
     habit squares — collapsed squares slide behind it (black-hole
     collapse). It is transparent for mouse events, so clicking, dragging
     and hovering the middle behave exactly as they did when the
-    container painted the circle itself. While 2+ timers run it also
-    carries ✕ / ← chips on its rim — the same actions as the
+    container painted the circle itself. While 2+ timers run the
+    circle itself is drawn larger (BUBBLE_D_MULTI) and carries its
+    ✕ / ← chips out on the enlarged rim — the same actions as the
     squares' chips, applied to ALL running timers at once — plus an
     A chip while 2+ of the running timers are auto-mapped (arm/pause
     auto for all of them) and a # chip while 2+ idle countdowns pend
@@ -1599,14 +1656,19 @@ class BubbleCore(QWidget):
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.setFixedSize(CORE_D, CORE_D)   # circle + chip margin
         pm = QPixmap(TAIL_ICON)
+        self.tail_pm = QPixmap()
+        self.tail_pm_multi = QPixmap()
         if not pm.isNull():
             # fill the circle: the icon's edge reaches the circle's inner
             # edge (the source image is square, so it spans the diameter)
+            # — one scale per circle size (it grows while 2+ timers run)
             self.tail_pm = pm.scaled(BUBBLE_D - 4, BUBBLE_D - 4,
                                      Qt.KeepAspectRatio,
                                      Qt.SmoothTransformation)
-        else:
-            self.tail_pm = QPixmap()
+            self.tail_pm_multi = pm.scaled(BUBBLE_D_MULTI - 4,
+                                           BUBBLE_D_MULTI - 4,
+                                           Qt.KeepAspectRatio,
+                                           Qt.SmoothTransformation)
 
     def badge_rects(self):
         """
@@ -1627,7 +1689,8 @@ class BubbleCore(QWidget):
                'count': None}
         if len(win.timers) < 2:
             return out
-        k = int((BUBBLE_D / 2 - 4) * 0.7071)   # chips sit on the rim
+        d = core_bubble_d(len(win.timers))
+        k = int((d / 2 - 4) * 0.7071)   # chips sit on the (enlarged) rim
         c = CORE_D // 2
         half = CORE_BADGE_D // 2
         out['x'] = QRect(c + k - half, c - k - half,
@@ -1652,16 +1715,19 @@ class BubbleCore(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         c = QPoint(CORE_D // 2, CORE_D // 2)
+        d = core_bubble_d(len(self.window().timers))
+        r = d // 2
         p.setPen(Qt.NoPen)
         p.setBrush(BG_COLOR)
-        p.drawEllipse(c, BUBBLE_D // 2, BUBBLE_D // 2)
+        p.drawEllipse(c, r, r)
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(BORDER_RUN if self.window().any_running()
                       else BORDER_IDLE, 2))
-        p.drawEllipse(c, BUBBLE_D // 2, BUBBLE_D // 2)
-        if not self.tail_pm.isNull():
-            p.drawPixmap(c.x() - self.tail_pm.width() // 2,
-                         c.y() - self.tail_pm.height() // 2, self.tail_pm)
+        p.drawEllipse(c, r, r)
+        pm = self.tail_pm_multi if d == BUBBLE_D_MULTI else self.tail_pm
+        if not pm.isNull():
+            p.drawPixmap(c.x() - pm.width() // 2,
+                         c.y() - pm.height() // 2, pm)
         else:
             p.setPen(TEXT_COLOR)
             p.setFont(QFont('Sans', 12, QFont.Bold))

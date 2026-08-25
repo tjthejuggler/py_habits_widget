@@ -715,3 +715,60 @@ The squares and the center circle were getting cluttered with chips:
   (`x`/`back`/`auto`/`auto_on`/`count`); the container hit-tests all
   four chips in one dispatch. Covered by the new core-chip checks in
   smoke-test `[2b]`/`[3b]`.
+
+### Follow-up (same day): the circle grows while it carries the all-timers chips
+
+With 2+ timers running, the ✕ / ← / A / # chips crowded the middle of
+the circle's face. The center circle now **grows to 80 px**
+(`BUBBLE_D_MULTI`; new helper `core_bubble_d(n_timers)` returns it
+while 2+ timers run, else the usual `BUBBLE_D` 64) and the chips sit
+on the **enlarged rim** — `badge_rects()` derives their 45° offset
+from the active diameter, so they land ~34 px from center instead of
+~27 px. `CORE_D` is now derived from `BUBBLE_D_MULTI` (100 → 116) so
+the bigger circle and its chips stay inside the (mouse-transparent,
+otherwise invisible) core widget; the tail icon is pre-scaled once per
+size (`tail_pm` / `tail_pm_multi`).
+
+Hit-tests follow the same diameter: the container's stop-all click
+test (`mousePressEvent`) and the tooltip square-at test
+(`_square_at_cursor`) both use `core_bubble_d(len(timers)) / 2`, so
+clicks on the grown circle still stop every timer and tucked squares
+stay hidden behind it. Ring radii (`REST_R` / `TUCK_R`) still derive
+from the base 64 px circle — running squares already sit `RUN_GAP`
+clear of the enlarged rim, and tucked ones are meant to hide behind
+it. Full smoke test passes unchanged.
+
+## PC Bubble Widget — Circle Drag-vs-Click + Auto-Detect Re-Arm (2026-08-25)
+
+Two fixes:
+
+- **Dragging by the middle circle no longer stops every timer.** The
+  circle (and its ✕ / ← / A / # chips) fired their action on
+  *press*, so click-and-drag to move the widget first discarded all
+  timers. Presses on the circle/chips now arm a pending action
+  (`BubbleWidget._arm_core_action`) and only fire on release if the
+  pointer never wandered past `DRAG_THRESHOLD` — the same
+  click-vs-drag rule the squares have always used. On Wayland the
+  compositor's move grab eats the release, so there the action still
+  fires on press (unchanged historical behaviour); on xcb/XWayland
+  (the normal setup) the drag cancels the pending stop-all and just
+  moves the widget. Covered by smoke-test `[5b]`.
+- **Auto-detect re-arms after a manual stop.** Root cause of "I
+  stopped the timer, kept working / clicked around other VSCode
+  windows and auto never came back": every manual stop arms a
+  suppress (`note_manual_toggle`), and `_tick` only lifted it when
+  the active window's **class** stopped matching the mapping — but
+  switching between windows of the *same* app (VSCode → VSCode,
+  another project) keeps the class, so the suppress never lifted.
+  `_suppress` is now a dict of `habit → (stop_time,
+  focus.changed_at)` and lifts when (a) the mapping stops matching,
+  (b) **any real window switch** follows the stop (a focus-identity
+  change — same-class switches count, caption renames still don't),
+  or (c) `MANUAL_STOP_SUPPRESS_S` (5 s) elapses, with the additional
+  guard that a press must land *after* the stop (the stop click
+  itself no longer re-qualifies the window — same rule auto-stops
+  already had). Net effect: typing on in the same window right after
+  a stop still doesn't instantly undo it, but switching projects —
+  or working on a few seconds later — brings the auto timer back.
+  The A chip remains the lasting opt-out. Covered by four new checks
+  in smoke-test `[8]`.

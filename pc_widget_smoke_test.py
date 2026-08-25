@@ -576,6 +576,49 @@ def main() -> int:
     check('release ends the drag', bubble._drag_offset is None)
     check('drag does not toggle the timer', 'Stretch' not in bubble.timers)
 
+    # ── center circle click vs drag (stop-all) ─────────────────────────
+    print('[5b] center circle click vs drag')
+    c = bubble._center()
+
+    def bub_ev(ev_type, button, buttons, gpos):
+        return QMouseEvent(ev_type, QPointF(c.x(), c.y()), gpos,
+                           button, buttons, Qt.NoModifier)
+
+    bubble.start_timer('Meditation')
+    bubble.start_timer('Reading')
+    check('two timers run for the circle tests', len(bubble.timers) == 2)
+    # press on the circle: nothing may fire yet — only a quick click
+    # (release without wandering) stops the timers
+    bubble.mousePressEvent(bub_ev(QEvent.MouseButtonPress, Qt.LeftButton,
+                                  Qt.LeftButton, gp))
+    check('circle press does not stop the timers yet',
+          len(bubble.timers) == 2
+          and bubble._pending_core_action is not None)
+    bubble.mouseReleaseEvent(bub_ev(QEvent.MouseButtonRelease, Qt.LeftButton,
+                                    Qt.NoButton, gp))
+    check('circle click (press + release) stops every timer',
+          len(bubble.timers) == 0)
+    # press again, then drag past the threshold: the widget moves and
+    # the stop-all must NOT fire on release
+    bubble.start_timer('Meditation')
+    bubble.start_timer('Reading')
+    bubble.mousePressEvent(bub_ev(QEvent.MouseButtonPress, Qt.LeftButton,
+                                  Qt.LeftButton, gp))
+    bubble.mouseMoveEvent(QMouseEvent(QEvent.MouseMove,
+                                      QPointF(c.x() + 30, c.y()),
+                                      QPointF(700, 700),
+                                      Qt.NoButton, Qt.LeftButton,
+                                      Qt.NoModifier))
+    check('circle drag cancels the pending stop-all',
+          bubble._pending_core_action is None
+          and bubble._drag_offset is not None)
+    bubble.mouseReleaseEvent(bub_ev(QEvent.MouseButtonRelease, Qt.LeftButton,
+                                    Qt.NoButton, QPointF(700, 700)))
+    check('circle drag moves the widget, never stops the timers',
+          len(bubble.timers) == 2 and bubble._drag_offset is None)
+    bubble.cancel_timer('Meditation')
+    bubble.cancel_timer('Reading')
+
     # ── stats module + center-bubble tooltip ───────────────────────────
     print('[6] stats + bubble tooltip')
     from pc_widget_stats import HabitStats as Stats
@@ -1106,6 +1149,54 @@ def main() -> int:
     ctrl._backend.focus.update('browser', False, 'web')
     ctrl._tick()
     check('leaving after the resume still auto-stops',
+          'Meditation' not in running)
+
+    # manual-stop suppress: the stop must not be undone by the very
+    # next tick of typing, but it must lift on a REAL window switch —
+    # even to another window of the SAME class (another project in the
+    # same editor). The old class-level lift never fired for same-app
+    # switches, so auto stayed dead until a different app was focused:
+    # the "stopped it, clicked around VSCode, auto never came back" bug
+    from auto_detect import MANUAL_STOP_SUPPRESS_S
+    ctrl._backend.active_class = 'code'
+    ctrl._backend.active_caption = 'main.py — code'
+    ctrl._backend.focus.update('code', False, 'main.py — code')
+    ctrl._backend.focus.changed_at = time.monotonic() - 5
+    ctrl._input.last_press = time.monotonic()   # fresh press, after any stop
+    ctrl._input.last_activity = time.monotonic()
+    ctrl._tick()
+    check('press inside starts (manual-stop setup)',
+          'Meditation' in running)
+    ctrl.note_manual_toggle('Meditation', False)
+    running.discard('Meditation')               # the widget stopped it
+    ctrl._input.last_press = time.monotonic()   # typing goes on…
+    ctrl._tick()
+    check('manual stop holds while typing in the same window',
+          'Meditation' not in running)
+    # …but switching to another window of the SAME class re-arms auto
+    ctrl._backend.active_caption = 'other.py — code'
+    ctrl._backend.focus.update('code', False, 'other.py — code')
+    ctrl._input.last_press = time.monotonic()   # press inside the new window
+    ctrl._tick()
+    check('same-class window switch after the stop re-arms auto',
+          'Meditation' in running)
+    running.discard('Meditation')
+    # …and the suppress ages out: working on in the same window
+    # becomes a new session once the grace has passed
+    ctrl.note_manual_toggle('Meditation', False)
+    running.discard('Meditation')
+    stop_at, focus_at = ctrl._suppress['Meditation']
+    ctrl._suppress['Meditation'] = (stop_at - MANUAL_STOP_SUPPRESS_S - 1,
+                                    focus_at)
+    ctrl._input.last_press = time.monotonic()
+    ctrl._tick()
+    check('suppress ages out after the grace period',
+          'Meditation' in running)
+    # leave → reset ownership for the degraded-mode block below
+    ctrl._backend.active_class = 'browser'
+    ctrl._backend.focus.update('browser', False, 'web')
+    ctrl._tick()
+    check('leaving after the manual-stop tests still auto-stops',
           'Meditation' not in running)
 
     # degraded mode (no input devices): focus alone drives the timer
