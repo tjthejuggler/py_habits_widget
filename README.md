@@ -772,3 +772,36 @@ Two fixes:
   or working on a few seconds later — brings the auto timer back.
   The A chip remains the lasting opt-out. Covered by four new checks
   in smoke-test `[8]`.
+
+## PC Bubble Widget — Auto-Detect False Start on Window Toggle Fixed (2026-08-25)
+
+Auto-detect kept starting timers from *merely toggling to* a mapped
+window (alt-tab, taskbar click) or with the window just open — no
+typing/clicking inside it. Root cause: the "press landed INSIDE the
+window" rule compares `InputActivityMonitor.last_press` against
+`_FocusTracker.changed_at`, and both timestamps were taken as
+`time.monotonic()` *when each thread processed its event*. The press
+that raises a window and the window's KWin activation signal travel
+two independent paths (the evdev daemon thread vs DBus → the Qt main
+thread), so which stamp landed first was a pure GIL/scheduler race —
+and whenever the DBus side won, the raising press itself counted as
+"interaction inside the window" and the next 1-second `_tick`
+auto-started the timer. Fix: presses are now stamped with the
+**kernel event timestamp** from the evdev `timeval`
+(`_buffer_has_press` became `_buffer_times`). Live measurement then
+showed a second trap: evdev stamps events with **CLOCK_REALTIME**
+(wall clock) by default — 1566/1566 captured events compared "in the
+future" against `time.monotonic()` — so every opened device fd is
+switched to CLOCK_MONOTONIC via `EVIOCSCLOCKID` (`0x400445a0`,
+`_IOW('E', 0xa0, int)` per this system's `linux/input.h`), with a
+one-time clock-domain sanity check in `_loop` that falls back to
+read-time stamping if the ioctl is ever unsupported. With both pieces
+in place the kernel stamps the raising press strictly before the
+window manager can even see it, while `changed_at` is only set once
+the activation has reached us over DBus — so the raising press always
+compares older, *by construction*, no matter which thread runs first.
+A genuine press inside the window (a human reaction time later) still
+passes. Smoke-test `[8]` encodes the race (raising press stamped
+20 ms before the activation) plus kernel-timestamp extraction checks,
+and `[9]` covers the wall-clock fallback; decision recorded as an ADR
+in the code graph.

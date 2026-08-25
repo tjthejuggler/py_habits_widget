@@ -944,7 +944,7 @@ def main() -> int:
     print('[8] auto-detect start rule')
     import struct as _struct
     from auto_detect import (AutoDetectController, _FocusTracker,
-                             _buffer_has_press, MappingRule)
+                             _buffer_times, MappingRule)
 
     class FakeBackend:
         def __init__(self):
@@ -974,11 +974,15 @@ def main() -> int:
     ctrl._backend = FakeBackend()
     ctrl._input = FakeInput()
 
-    # taskbar/alt-tab raise: the press that raised it predates the
-    # focus change, and mouse movement afterwards is not a press
+    # taskbar/alt-tab raise: the press that raised the window is
+    # KERNEL-stamped a few ms before the activation reaches us (the
+    # old read-time stamping made this a scheduler race — whenever the
+    # DBus signal was processed first, the raising press counted as a
+    # press INSIDE the window and auto-started on a mere toggle), and
+    # mouse movement afterwards is not a press
     ctrl._backend.active_class = 'code'
     ctrl._backend.focus.update('code', False, 'main.py — code')
-    ctrl._input.last_press = time.monotonic() - 10    # the raising click
+    ctrl._input.last_press = time.monotonic() - 0.02  # the raising click
     ctrl._input.last_activity = time.monotonic() - 0.5  # mouse moving now
     ctrl._tick()
     check('taskbar click / alt-tab raise does NOT auto-start',
@@ -1293,17 +1297,32 @@ def main() -> int:
     check('history dialog constructs', hist_dlg.list.count() >= 0)
     hist_dlg.deleteLater()
 
-    # evdev parsing: only key/button DOWN counts, movement never does
-    press_rec = _struct.pack('<QQHHi', 0, 0, 0x01, 30, 1)   # KEY_A down
-    rel_rec = _struct.pack('<QQHHi', 0, 0, 0x02, 0, 5)      # mouse movement
-    check('evdev: press detected in chunk',
-          _buffer_has_press(press_rec + rel_rec))
+    # evdev parsing: only key/button DOWN counts, movement never does —
+    # and the timestamps must be the KERNEL's (CLOCK_MONOTONIC), never
+    # the moment our thread parsed the chunk: read-time stamping was
+    # the false-auto-start bug (the raising press raced the activation
+    # DBus signal and could compare as newer, so merely toggling to a
+    # mapped window started its timer)
+    def _rec(ts, ev_type, code, value):
+        sec = int(ts)
+        return _struct.pack('<QQHHi', sec, int((ts - sec) * 1e6),
+                            ev_type, code, value)
+
+    now = time.monotonic()
+    press_rec = _rec(now - 0.5, 0x01, 30, 1)   # KEY_A down (kernel ts)
+    rel_rec = _rec(now - 0.4, 0x02, 0, 5)      # mouse movement
+    last_ts, press_ts = _buffer_times(press_rec + rel_rec)
+    check('evdev: press detected in chunk', press_ts is not None)
+    check('evdev: press keeps its KERNEL timestamp, not parse time',
+          press_ts is not None and abs(press_ts - (now - 0.5)) < 0.01
+          and last_ts is not None and abs(last_ts - (now - 0.4)) < 0.01)
     check('evdev: pure mouse movement is not a press',
-          not _buffer_has_press(rel_rec * 3))
+          _buffer_times(rel_rec * 3)[1] is None)
     check('evdev: release / autorepeat are not presses',
-          not _buffer_has_press(
-              _struct.pack('<QQHHi', 0, 0, 0x01, 30, 0)
-              + _struct.pack('<QQHHi', 0, 0, 0x01, 30, 2)))
+          _buffer_times(_rec(now, 0x01, 30, 0)
+                        + _rec(now, 0x01, 30, 2))[1] is None)
+    check('evdev: unparseable chunk yields no timestamps',
+          _buffer_times(b'hello') == (None, None))
 
     # ── input monitor survives device churn (the long-uptime bug) ──────
     # A monitor that opens /dev/input once at startup goes blind when a
@@ -1354,6 +1373,19 @@ def main() -> int:
     time.sleep(0.4)
     check('replacement device is adopted and watched',
           mon.idle_seconds() < 1.0)
+
+    # clock-domain guard: a device stamping events in WALL-CLOCK time
+    # (evdev's default when EVIOCSCLOCKID is unavailable) must not
+    # poison last_press with another clock's numbers — the read-time
+    # fallback keeps the timestamp in the monotonic domain
+    now = time.monotonic()
+    wall = time.time()
+    _os.write(w2, _struct.pack('<QQHHi', int(wall),
+                               int((wall - int(wall)) * 1e6),
+                               0x01, 30, 1))     # KEY_A down, wall clock
+    time.sleep(0.4)
+    check('wall-clock device falls back to read-time stamping',
+          now - 5 < mon.last_press < now + 5)
     mon.stop()
     mon._thread.join(2.0)
     check('monitor thread exits on stop', not mon._thread.is_alive())

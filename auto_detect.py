@@ -27,7 +27,15 @@ Backends (probed in this order, silent no-op when none fits):
 (/dev/input/event*) in a background thread — works on Wayland where
 global input hooks don't exist; requires the user to be in the
 `input` group (checked at runtime; without it the idle-stop rule is
-disabled and focus alone drives the timer). The thread rescans
+disabled and focus alone drives the timer). Presses are stamped with
+the KERNEL event timestamp (each fd is switched to CLOCK_MONOTONIC —
+the clock behind time.monotonic() — via EVIOCSCLOCKID, because evdev
+defaults to wall-clock stamps), never with "when our thread read the
+device": the
+press that merely RAISES a window (alt-tab, taskbar click) is stamped
+by the kernel strictly before the window manager can react to it, so
+it can never masquerade as a press INSIDE the window no matter which
+thread the scheduler happens to run first. The thread rescans
 /dev/input periodically: keyboards and mice are re-enumerated on
 every bluetooth reconnect, dock replug and suspend/resume cycle
 (often with a NEW event node), and a monitor that only trusted the
@@ -123,6 +131,8 @@ callDBus("@S@", "@P@", "@I@", "WindowList", JSON.stringify(out));
 # ── keyboard/mouse activity (evdev; Wayland-safe, no root if in `input`) ──
 
 EVIOCGBIT_EVTYPE = 0x80044520   # EVIOCGBIT(0, 4): supported-event-types bitmap
+EVIOCSCLOCKID = 0x400445a0      # EVIOCSCLOCKID — _IOW('E', 0xa0, int), per
+                                # linux/input.h: pick the event timestamp clock
 EV_KEY_BIT = 0x02               # keyboards, mice, touchpads all set this
 
 # evdev input_event on x86_64: timeval (16) + type (2) + code (2) + value (4)
@@ -131,18 +141,32 @@ EVDEV_EV_KEY = 0x01             # key/button events (movement is EV_REL/EV_ABS)
 EVDEV_KEY_DOWN = 1              # value 1 = press (0 = release, 2 = autorepeat)
 
 
-def _buffer_has_press(data: bytes) -> bool:
+def _buffer_times(data: bytes):
     """
-    True if an evdev chunk contains at least one key/button PRESS.
-    Mouse movement, releases and autorepeat don't count — only a real
-    press counts as "interacting with the window".
+    (last_event_ts, last_press_ts) for an evdev chunk: the kernel's
+    CLOCK_MONOTONIC timestamps (same clock as time.monotonic()) of the
+    newest event and of the newest key/button PRESS — None where the
+    chunk holds none. Mouse movement, releases and autorepeat never
+    produce a press timestamp; only a real press counts as
+    "interacting with the window".
+
+    The timestamps come from the KERNEL, not from when our thread got
+    around to reading the device. That distinction is what makes the
+    "press landed INSIDE the window" rule race-free — see
+    InputActivityMonitor._loop.
     """
     size = _EVDEV_EVENT.size
+    last = None
+    press = None
     for off in range(0, len(data) - size + 1, size):
-        _, _, ev_type, _, value = _EVDEV_EVENT.unpack_from(data, off)
+        sec, usec, ev_type, _, value = _EVDEV_EVENT.unpack_from(data, off)
+        ts = sec + usec / 1e6
+        if last is None or ts > last:
+            last = ts
         if ev_type == EVDEV_EV_KEY and value == EVDEV_KEY_DOWN:
-            return True
-    return False
+            if press is None or ts > press:
+                press = ts
+    return last, press
 
 
 class InputActivityMonitor:
@@ -165,8 +189,15 @@ class InputActivityMonitor:
 
     def __init__(self):
         self.last_activity = time.monotonic()
-        self.last_press = 0.0    # last key/button DOWN (movement never counts)
+        # last key/button DOWN (movement never counts); carries the
+        # press's KERNEL CLOCK_MONOTONIC timestamp, not when our
+        # thread read it — see _loop for why that is load-bearing
+        self.last_press = 0.0
         self.available = False
+        # None = not yet verified, True = kernel stamps are trusted
+        # CLOCK_MONOTONIC, False = incomparable clock → read-time
+        # stamping fallback (set once, in _loop)
+        self._ts_ok = None
         self.rescan_interval = self.RESCAN_SECONDS
         self._stop_evt = threading.Event()
         self._thread = None
@@ -206,6 +237,16 @@ class InputActivityMonitor:
                 buf = bytearray(4)
                 fcntl.ioctl(fd, EVIOCGBIT_EVTYPE, buf, True)
                 if buf[0] & EV_KEY_BIT:
+                    # evdev stamps events with CLOCK_REALTIME (wall
+                    # clock) by default — a DIFFERENT clock than the
+                    # monotonic one focus.changed_at lives in, so raw
+                    # kernel timestamps would always compare "newer"
+                    # and every press would count as interaction.
+                    # Switch the fd to CLOCK_MONOTONIC (kernel ≥ 3.19);
+                    # if the ioctl fails, _loop's one-time domain
+                    # check falls back to read-time stamping.
+                    fcntl.ioctl(fd, EVIOCSCLOCKID,
+                                struct.pack('i', time.CLOCK_MONOTONIC))
                     devices[path] = fd
                 else:
                     os.close(fd)
@@ -234,9 +275,43 @@ class InputActivityMonitor:
                 try:
                     data = os.read(fd, 8192)
                     if data:
-                        self.last_activity = time.monotonic()
-                        if _buffer_has_press(data):
-                            self.last_press = time.monotonic()
+                        # stamp with the KERNEL event time, not read
+                        # time. The raising press and the window's
+                        # activation signal travel two independent
+                        # paths (this thread vs KWin → DBus → the Qt
+                        # main thread); stamping at read time made
+                        # which landed first a pure scheduler race,
+                        # and whenever the DBus side won, the press
+                        # that merely RAISED the window (alt-tab key,
+                        # taskbar click) counted as "interacting with
+                        # the window" — auto-start fired on a mere
+                        # toggle to the window. The kernel stamps the
+                        # press before the window manager can even see
+                        # it, and focus.changed_at is only set once the
+                        # activation has reached us, so
+                        # press_ts <= changed_at holds for the raising
+                        # press BY CONSTRUCTION; a genuine press inside
+                        # the window (a human reaction time later)
+                        # still beats it.
+                        last_ts, press_ts = _buffer_times(data)
+                        now = time.monotonic()
+                        if self._ts_ok is None and last_ts is not None:
+                            # one-time clock-domain check: only trust
+                            # kernel stamps when they actually live in
+                            # the monotonic clock (EVIOCSCLOCKID worked)
+                            self._ts_ok = abs(last_ts - now) < 5.0
+                        if self._ts_ok is not False:
+                            self.last_activity = (last_ts
+                                                  if last_ts is not None
+                                                  else now)
+                            if press_ts is not None:
+                                self.last_press = press_ts
+                        else:
+                            # incomparable clock — old read-time
+                            # stamping (rare; keeps the feature alive)
+                            self.last_activity = now
+                            if press_ts is not None:
+                                self.last_press = now
                 except OSError:         # device vanished — drop it
                     self._drop(fds, fd)
         self._close_all(fds)
@@ -910,7 +985,12 @@ class AutoDetectController(QObject):
         # a real press (key down / button down) must land INSIDE the
         # focused window, AFTER it became active: mouse movement,
         # button releases and the press that merely raised the window
-        # (alt-tab, taskbar click, cycling its icon) never satisfy this
+        # (alt-tab, taskbar click, cycling its icon) never satisfy
+        # this. last_press carries the press's KERNEL timestamp, so
+        # the raising press — stamped by the kernel before KWin could
+        # react — always compares older than changed_at (stamped only
+        # once the activation reached us); no thread-scheduling race
+        # can flip that order
         interacted = (
             self._input.last_press > self._backend.focus.changed_at
             if self._input.available else True)
