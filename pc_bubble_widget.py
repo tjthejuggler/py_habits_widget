@@ -41,7 +41,8 @@ from PyQt5.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QPen,
                          QFontMetrics, QCursor)
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QSystemTrayIcon, QMenu, QAction, QToolTip,
-    QDialog, QDateTimeEdit, QFormLayout, QDialogButtonBox, QLabel,
+    QDialog, QDateTimeEdit, QDialogButtonBox, QGridLayout, QLabel,
+    QPushButton, QVBoxLayout,
 )
 
 from pc_widget_sync import (
@@ -1827,39 +1828,200 @@ class FlashLabel(QWidget):
         p.end()
 
 
+STOP_EDIT_QSS = """
+QLabel { color: #ebebeb; background: transparent; font-size: 12px; }
+QLabel#title { font-size: 15px; font-weight: bold; }
+QLabel#dim { color: #9a9aa5; font-size: 11px; }
+QDateTimeEdit {
+    background: rgba(255, 255, 255, 0.10);
+    color: #ebebeb;
+    border: 1px solid #4a4a55;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 13px;
+    selection-background-color: #2f6b1a;
+}
+QDateTimeEdit:hover { border-color: #6a6a78; }
+QDateTimeEdit::drop-down { width: 22px; border: none; }
+QPushButton {
+    background: #2c2c33;
+    color: #ebebeb;
+    border: 1px solid #4a4a55;
+    border-radius: 9px;
+    padding: 6px 16px;
+    font-size: 12px;
+}
+QPushButton:hover { background: #3a3a44; }
+QPushButton:pressed { background: #45454f; }
+QPushButton#ok { border-color: rgb(82, 196, 26); color: rgb(120, 220, 80); }
+QPushButton#ok:hover { background: rgba(82, 196, 26, 0.20); }
+QPushButton[stepper="true"] { padding: 0; border-radius: 6px; font-size: 9px; }
+QPushButton[stepper="true"]:hover { background: #4a4a55; }
+QCalendarWidget QWidget { alternate-background-color: #26262c; }
+QCalendarWidget QAbstractItemView {
+    background: #24242a;
+    color: #ebebeb;
+    selection-background-color: #2f6b1a;
+    selection-color: #ffffff;
+}
+QCalendarWidget QWidget#navigationBar { background: #2c2c33; }
+QMenu { background: #24242a; color: #ebebeb; }
+"""
+
+
 class StopEditDialog(QDialog):
     """
     "Stop and edit" popup: corrects a session's start/end times before
     the stop is finalized and queued to the bridge. OK stops the timer
     with the edited times; Cancel leaves the timer running untouched.
+
+    Bubble-native, not a desktop window: frameless + translucent with a
+    hand-painted rounded panel (same dark glass and running-green rim as
+    the widget), sharing the bubble's bypass/stays-on-top flags so it can
+    never sink behind the always-on-top widget, and parked right BELOW
+    the widget (position_below) so it is instantly reachable. Each time
+    field keeps full keyboard editing and gains ▲/▼ steppers that nudge
+    it ±1 minute per click (hold to ramp).
     """
 
+    STEP_SECONDS = 60      # one ▲/▼ click = one minute
+
     def __init__(self, habit_name: str, start: datetime, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle('Stop timer — {}'.format(habit_name))
+        super().__init__(parent,
+                         Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
+                         Qt.X11BypassWindowManagerHint)
+        self.setWindowTitle('Tail PC Widget Edit')  # matched by keep_above.js
         self.setModal(True)
-        layout = QFormLayout(self)
-        self.start_edit = QDateTimeEdit(QDateTime(start), self)
-        self.end_edit = QDateTimeEdit(QDateTime(datetime.now()), self)
-        for editor in (self.start_edit, self.end_edit):
-            editor.setCalendarPopup(True)
-            editor.setDisplayFormat('yyyy-MM-dd HH:mm')
+        self.setWindowIcon(QIcon(TAIL_ICON))
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet(STOP_EDIT_QSS)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(8)
+
+        title = QLabel('✎ Stop timer — {}'.format(habit_name))
+        title.setObjectName('title')
+        root.addWidget(title)
+        subtitle = QLabel('running {}'.format(
+            fmt_elapsed((datetime.now() - start).total_seconds())))
+        subtitle.setObjectName('dim')
+        root.addWidget(subtitle)
+        root.addSpacing(4)
+
+        grid = QGridLayout()
+        grid.setVerticalSpacing(8)
+        grid.setHorizontalSpacing(8)
+        self.start_edit = self._time_edit(start)
+        self.end_edit = self._time_edit(datetime.now())
         # a session can never end before it began — bump the end
         # along whenever the start moves past it
         self.end_edit.setMinimumDateTime(self.start_edit.dateTime())
         self.start_edit.dateTimeChanged.connect(
             self.end_edit.setMinimumDateTime)
-        layout.addRow('Started', self.start_edit)
-        layout.addRow('Ended', self.end_edit)
-        hint = QLabel('OK stops the timer and records the corrected '
-                      'times — Cancel keeps it running.')
+        for row, (label, editor, name) in enumerate((
+                ('Started', self.start_edit, 'start'),
+                ('Ended', self.end_edit, 'end'))):
+            lab = QLabel(label)
+            lab.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            grid.addWidget(lab, row, 0)
+            grid.addWidget(editor, row, 1)
+            grid.addWidget(self._steppers(editor, name), row, 2)
+        root.addLayout(grid)
+
+        hint = QLabel('✓ Stop records the corrected times — '
+                      'Keep running changes nothing.')
+        hint.setObjectName('dim')
         hint.setWordWrap(True)
-        layout.addRow(hint)
+        root.addWidget(hint)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok |
                                    QDialogButtonBox.Cancel)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText('✓ Stop timer')
+        ok.setObjectName('ok')
+        cancel = buttons.button(QDialogButtonBox.Cancel)
+        cancel.setText('Keep running')
+        cancel.setAutoDefault(False)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addRow(buttons)
+        root.addWidget(buttons, 0, Qt.AlignRight)
+
+        self.adjustSize()   # geometry must be final before position_below()
+
+    def _time_edit(self, value: datetime) -> QDateTimeEdit:
+        """Dark editable field — type any date/time, 📅 opens a calendar."""
+        editor = QDateTimeEdit(QDateTime(value), self)
+        editor.setCalendarPopup(True)
+        editor.setDisplayFormat('yyyy-MM-dd HH:mm')
+        # the tiny native spin arrows are replaced by the fat ▲/▼ pair
+        editor.setButtonSymbols(QDateTimeEdit.NoButtons)
+        return editor
+
+    def _steppers(self, editor: QDateTimeEdit, name: str) -> QWidget:
+        """
+        ▲/▼ pair next to a field: each click steps the time by one
+        minute (auto-repeat ramps while held). The field itself stays
+        fully editable by typing — the buttons only ever add ±60 s.
+        """
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+        for suffix, arrow, secs in (('_up', '▲', self.STEP_SECONDS),
+                                    ('_down', '▼', -self.STEP_SECONDS)):
+            btn = QPushButton(arrow)
+            btn.setObjectName(name + suffix)
+            btn.setProperty('stepper', True)
+            btn.setFixedSize(26, 20)
+            btn.setToolTip('1 minute {}'.format(
+                'later' if secs > 0 else 'earlier'))
+            btn.setAutoRepeat(True)          # hold to ramp through minutes
+            btn.setAutoRepeatDelay(350)
+            btn.setAutoRepeatInterval(70)
+            btn.setAutoDefault(False)        # Enter must stay on ✓ Stop
+            btn.clicked.connect(
+                lambda _=False, ed=editor, s=secs:
+                    ed.setDateTime(ed.dateTime().addSecs(s)))
+            v.addWidget(btn)
+        return box
+
+    def paintEvent(self, _):
+        """The bubble look: dark glass rounded panel, running-green rim."""
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(BG_COLOR)
+        p.drawRoundedRect(self.rect(), 16, 16)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(BORDER_RUN, 2))        # green rim — session is running
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 15, 15)
+        p.end()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # override-redirect windows stack by raise order — ours is the
+        # newest, so it rides above the always-on-top bubble
+        self.raise_()
+        self.activateWindow()
+
+    def position_below(self, anchor: QWidget, gap: int = 8):
+        """
+        Centers the popup directly below the anchor widget (the bubble),
+        flipping above it when the screen ends first, and clamping to
+        the screen either way. Best-effort on platforms that refuse
+        client-side positioning (native Wayland) — there the compositor
+        decides.
+        """
+        geo, anchor_geo = self.frameGeometry(), anchor.frameGeometry()
+        screen = QApplication.primaryScreen().availableGeometry()
+        x = anchor_geo.center().x() - geo.width() // 2
+        y = anchor_geo.bottom() + 1 + gap
+        if y + geo.height() > screen.bottom():   # no room below → flip above
+            y = anchor_geo.top() - geo.height() - gap
+        x = min(max(screen.left(), x), screen.right() - geo.width() + 1)
+        y = min(max(screen.top(), y), screen.bottom() - geo.height() + 1)
+        self.move(x, y)
 
     def start_time(self) -> datetime:
         return self.start_edit.dateTime().toPyDateTime()
@@ -2118,16 +2280,24 @@ class PcBubbleApp:
 
     def stop_and_edit(self, habit_name: str):
         """
-        Right-click "Stop and edit times": opens the correction popup
-        pre-filled with the running session's times. OK finalizes the
-        stop with whatever the user corrected; Cancel changes nothing
-        and the timer keeps running.
+        Right-click "Stop and edit times" (and the square's ✎ chip):
+        opens the correction popup pre-filled with the running session's
+        times, parked right BELOW the widget and painted like the bubble.
+        OK finalizes the stop with whatever the user corrected; Cancel
+        changes nothing and the timer keeps running.
         """
         start = self.bubble.timers.get(habit_name)
         if start is None:
             return
         dialog = StopEditDialog(habit_name, start, self.bubble)
-        if dialog.exec_() == QDialog.Accepted:
+        dialog.position_below(self.bubble)
+        self.bubble._pin_spread = True   # keep the ring spread under the popup
+        try:
+            accepted = dialog.exec_() == QDialog.Accepted
+        finally:
+            self.bubble._pin_spread = False
+            self.bubble._check_proximity()
+        if accepted:
             self.bubble.stop_timer(habit_name, start=dialog.start_time(),
                                    end=dialog.end_time())
 
@@ -2189,7 +2359,7 @@ KEEP_ABOVE_JS = """\
 function tailPcKeepAbove(w) {
     var c = String(w.caption);
     if (c === "Tail PC Widget" || c === "Tail PC Widget Flash"
-            || c === "Tail PC Widget Tip") {
+            || c === "Tail PC Widget Tip" || c === "Tail PC Widget Edit") {
         w.keepAbove = true;
         w.skipTaskbar = true;   // tray-only: no taskbar entry on KDE/Wayland
     }
@@ -2209,9 +2379,9 @@ def _enforce_keep_above() -> bool:
     """
     try:
         js_dir = os.path.expanduser('~/.config/pc_bubble_widget')
-        # v3: also keeps the custom tooltip window above; fresh filename so
+        # v4: also keeps the stop-and-edit popup above; fresh filename so
         # KWin reloads the content
-        js_path = os.path.join(js_dir, 'keep_above_v3.js')
+        js_path = os.path.join(js_dir, 'keep_above_v4.js')
         os.makedirs(js_dir, exist_ok=True)
         with open(js_path, 'w', encoding='utf-8') as f:
             f.write(KEEP_ABOVE_JS)

@@ -1,23 +1,16 @@
-# ADR: Angle-aware running-square orbit (pc_bubble_widget ring layout)
-
-Date: 2026-08-25
-Status: Accepted
+# ADR: StopEditDialog as a bubble-native popup (2026-08-25)
 
 ## Context
-The PC bubble widget's center circle grows from 64 px to 80 px (BUBBLE_D_MULTI) once 2+ timers run. Running habit squares are larger (SQUARE_D_RUN 67 px) axis-aligned widgets placed on a ring at fixed per-square angles (radians(90 − i·360/n)). Users reported the grown circle covering the running squares. A first fix (radius = rim + 4 + half-side) only guaranteed clearance at the square's near EDGE midpoint, i.e. at cardinal ring angles; at diagonal angles the square's near CORNER faces the circle and reaches half-side·(√2 − 1) ≈ 14 px closer, leaving ~10 px of overlap under the grown rim.
+The ✎-chip / "Stop and edit times…" popup was a plain modal QDialog. Because BubbleWidget is an override-redirect always-on-top window (FramelessWindowHint | WindowStaysOnTopHint | X11BypassWindowManagerHint), any normal managed dialog stacks BEHIND it — the popup appeared under the widget and had to be dragged away before use.
 
 ## Decision
-`run_radius(n_timers, angle)` computes, per square and per timer count, the ring radius at which the square's NEAREST point to the circle center sits exactly RUN_SLIVER (4 px) beyond the actual rim (core_bubble_d(n)/2):
-
-- Corner regime (both direction cosines clear the half-side): solve (R·u − h)² + (R·v − h)² = gap² → R = h·(u+v) + √(gap² − h²(2 − (u+v)²)).
-- Edge regime (weaker axis projects inside the body): R = (gap + h)/u.
-- Regime selected by whether the corner solution's weaker-axis extent exceeds h; the two regimes meet continuously (empty "neither" band).
-- Default angle π/4 is the worst case, used by window_side() for window headroom (the window cannot resize at runtime on Wayland).
-
-`_target_radius` uses this per-square radius at rest, and max(spread_r + RUN_GAP, run_radius) when hovered so a running square never tucks back under the rim. Idle/indicator squares keep the original TUCK_R/REST_R behaviour (black-hole tuck behind the circle is intentional for them).
+StopEditDialog (pc_bubble_widget.py) becomes a bubble-native popup:
+1. It shares the bubble's exact window-flag set (incl. X11BypassWindowManagerHint). Override-redirect windows stack by raise order, and its showEvent raise_()s it above the bubble — it can never sink behind the widget. App-modality still blocks input to the bubble.
+2. position_below(anchor) centers it directly under the anchor's frameGeometry with an 8 px gap, flips above when the screen ends first, clamps to the screen otherwise. Caller (PcBubbleApp.stop_and_edit) pins the ring spread while it is open, like context menus.
+3. Aesthetic: frameless + WA_TranslucentBackground with a hand-painted rounded panel (BG_COLOR fill, 2 px BORDER_RUN rim) and dark QSS (STOP_EDIT_QSS) for fields/buttons/labels/calendar — same palette as the widget, no OS chrome.
+4. Each QDateTimeEdit hides its native spin arrows and gains ▲/▼ stepper pairs (auto-repeat: 350 ms delay / 70 ms interval) that step ±60 s per click; the fields remain fully keyboard-editable. End-before-start invariant preserved via minimumDateTime coupling.
+5. Wayland fallback: window title "Tail PC Widget Edit" is matched by keep_above_v4.js (KWin script auto-loaded via DBus) for sessions where the widget runs without QT_QPA_PLATFORM=xcb.
 
 ## Consequences
-- Constant 4.00 px rim-to-square clearance at every ring angle and both circle sizes (verified numerically 0–90° in 15° steps; smoke test: "with 2+ timers every running square clears the grown rim").
-- The ring is no longer a perfect circle for running squares: diagonal squares orbit wider (91.4 px vs 77.5 px cardinal, 2+ timers) — every square individually "just clears" the circle.
-- Window grows to the 45° worst case (270 px for small habit counts; dominated by the spread ring for n ≥ 6 habits).
-- Geometry lives in pc_bubble_widget.py: run_radius(), window_side(), _target_radius(); constants RUN_SLIVER, RUN_GAP.
+- The dialog is invisible to the WM (no decoration/taskbar entry) — intentional; Enter/Escape still work via QDialogButtonBox defaults, steppers have autoDefault=False so Enter stays on ✓ Stop.
+- Smoke test §[4b] locks in flags, translucency, below-widget placement, on-screen containment, ±1-min stepping, start-past-end bumping, manual typing, and cancel-keeps-running.

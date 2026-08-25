@@ -138,10 +138,10 @@ tray click or menu recalls the bubble next to the tray.
   - dragging uses compositor-driven moves (`QWindow.startSystemMove()`);
     manual offset dragging remains the X11 fallback.
   - keep-above is enforced by a tiny KWin script the widget auto-loads via
-    DBus at startup (`~/.config/pc_bubble_widget/keep_above_v3.js`, matches the
+    DBus at startup (`~/.config/pc_bubble_widget/keep_above_v4.js`, matches the
     window titles "Tail PC Widget" / "Tail PC Widget Flash" /
-    "Tail PC Widget Tip"). It re-applies to windows added later in the
-    session; silently no-ops on non-KDE.
+    "Tail PC Widget Tip" / "Tail PC Widget Edit"). It re-applies to windows
+    added later in the session; silently no-ops on non-KDE.
   - "Recall bubble to tray" starts an interactive compositor move on
     Wayland (clients cannot position themselves) — one drag flings it back.
 
@@ -348,6 +348,40 @@ How it works on this KDE/Wayland machine (`auto_detect.py`):
   the `minutes:<habit>` slot via `HabitStats.habit_minutes_today()`,
   with the session count as detail: "today: 24 min (4 sessions)".
   Count-based habits keep their "today: N pts" line.
+
+## PC Bubble Widget — Stop-and-Edit Popup Redesign
+
+*(Added 2026-08-25)*
+
+- The ✎-chip / "Stop and edit times…" popup was a plain OS-styled modal
+  dialog that spawned **behind** the always-on-top bubble (it stacked as a
+  normal managed window under the bubble's `X11BypassWindowManagerHint`)
+  and had to be dragged out before it could be used. It is now a
+  bubble-native popup:
+  - **Parks below the widget** — `StopEditDialog.position_below()` centers
+    it directly under the bubble's frame with a small gap, flipping above
+    when the screen ends first and clamping to the screen either way. The
+    ring stays pinned spread while the popup is open (same as context
+    menus), so the running square stays visible beside it.
+  - **Never sinks behind the bubble** — it shares the bubble's window
+    flags (`FramelessWindowHint | WindowStaysOnTopHint |
+    X11BypassWindowManagerHint`), and its `showEvent` raises it above the
+    other override-redirect window. On KDE/Wayland the keep-above KWin
+    script (now `keep_above_v4.js`) also matches its "Tail PC Widget
+    Edit" title.
+  - **Bubble aesthetic** — frameless + translucent with a hand-painted
+    rounded panel (the widget's dark glass `BG_COLOR` and running-green
+    `BORDER_RUN` rim), dark styled fields/buttons/labels via QSS
+    (`STOP_EDIT_QSS`), title "✎ Stop timer — <habit>" with a dim
+    "running mm:ss" subtitle, and ✓ Stop timer / Keep running buttons.
+  - **▲/▼ minute steppers** — each time field carries a fat up/down pair
+    (the tiny native spin arrows are hidden); one click nudges the time
+    ±1 minute, holding auto-repeats to ramp. The fields stay fully
+    editable by typing (calendar popup included), and the end still can
+    never precede the start — it bumps along automatically.
+  - Smoke-tested in `pc_widget_smoke_test.py` §[4b]: flags, translucency,
+    below-widget centered placement, on-screen containment, ±1-minute
+    steps, start-past-end bumping, manual typing, cancel-keeps-running.
 
 ## PC Bubble Widget — Stop-and-Edit + Menu Icons
 

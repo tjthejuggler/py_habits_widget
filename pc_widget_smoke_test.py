@@ -553,6 +553,55 @@ def main() -> int:
           and any(s.pending > 0 and abs(s._radius - REST_R) < 0.5
                   for s in bubble.squares))
 
+    # ── stop-and-edit popup ────────────────────────────────────────────
+    print('[4b] stop-and-edit popup')
+    from PyQt5.QtCore import QDateTime, Qt
+    from PyQt5.QtWidgets import QPushButton
+
+    bubble.start_timer('Meditation')
+    sess = datetime.now() - timedelta(minutes=12)
+    bubble.timers['Meditation'] = sess
+    dlg = widget_mod.StopEditDialog('Meditation', sess, bubble)
+    flags = dlg.windowFlags()
+    check('popup shares the bubble\'s bypass + stays-on-top flags '
+          '(can never sink behind the widget)',
+          bool(flags & Qt.FramelessWindowHint)
+          and bool(flags & Qt.WindowStaysOnTopHint)
+          and bool(flags & Qt.X11BypassWindowManagerHint))
+    check('popup paints its own panel (translucent, no window chrome)',
+          dlg.testAttribute(Qt.WA_TranslucentBackground))
+    bubble.move(100, 20)                    # deterministic placement (the
+    dlg.position_below(bubble)              # offscreen screen is only 600 px
+    dgeo, bgeo = dlg.frameGeometry(), bubble.frameGeometry()
+    check('popup parks below the widget, centered on it',
+          dgeo.top() >= bgeo.bottom()
+          and abs(dgeo.center().x() - bgeo.center().x()) <= 1)
+    check('popup stays fully on the screen',
+          QApplication.primaryScreen().availableGeometry().contains(dgeo))
+
+    end0 = dlg.end_edit.dateTime()
+    dlg.findChild(QPushButton, 'end_up').click()
+    check('▲ steps the end time one minute forward',
+          dlg.end_edit.dateTime() == end0.addSecs(60))
+    dlg.findChild(QPushButton, 'end_down').click()
+    check('▼ steps it one minute back',
+          dlg.end_edit.dateTime() == end0)
+    for _ in range(15):                     # start walks past the end…
+        dlg.findChild(QPushButton, 'start_up').click()
+    check('start stepping past the end drags the end along (session order)',
+          dlg.end_edit.dateTime() >= dlg.start_edit.dateTime())
+    dlg.start_edit.setDateTime(
+        QDateTime(datetime.now() - timedelta(hours=2)))
+    check('times stay fully editable by typing (field not read-only)',
+          not dlg.start_edit.isReadOnly()
+          and abs((dlg.start_time()
+                   - (datetime.now() - timedelta(hours=2))).total_seconds())
+          < 1)
+    dlg.reject()
+    check('cancel leaves the timer running',
+          'Meditation' in bubble.timers)
+    bubble.cancel_timer('Meditation', flash=False)
+
     # ── square click vs drag ───────────────────────────────────────────
     print('[5] square click vs drag')
     from PyQt5.QtGui import QMouseEvent
