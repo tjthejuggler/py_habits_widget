@@ -586,6 +586,20 @@ def main() -> int:
     dlg.findChild(QPushButton, 'end_down').click()
     check('▼ steps it one minute back',
           dlg.end_edit.dateTime() == end0)
+    check('fields show time only — the timer is always today',
+          dlg.start_edit.displayFormat() == 'HH:mm'
+          and not dlg.start_edit.calendarPopup())
+    # hour rollover: park the start at 00:01 so the end's minimum
+    # allows any later time today, then step 10:59 over the hour
+    dlg.start_edit.setDateTime(
+        QDateTime(datetime.now().replace(hour=0, minute=1,
+                                          second=0, microsecond=0)))
+    base = QDateTime(datetime.now().replace(hour=10, minute=59,
+                                            second=0, microsecond=0))
+    dlg.end_edit.setDateTime(base)
+    dlg.findChild(QPushButton, 'end_up').click()
+    check('▲ rolls minutes over the hour (10:59 → 11:00)',
+          dlg.end_edit.dateTime() == base.addSecs(60))
     for _ in range(15):                     # start walks past the end…
         dlg.findChild(QPushButton, 'start_up').click()
     check('start stepping past the end drags the end along (session order)',

@@ -1857,15 +1857,6 @@ QPushButton#ok { border-color: rgb(82, 196, 26); color: rgb(120, 220, 80); }
 QPushButton#ok:hover { background: rgba(82, 196, 26, 0.20); }
 QPushButton[stepper="true"] { padding: 0; border-radius: 6px; font-size: 9px; }
 QPushButton[stepper="true"]:hover { background: #4a4a55; }
-QCalendarWidget QWidget { alternate-background-color: #26262c; }
-QCalendarWidget QAbstractItemView {
-    background: #24242a;
-    color: #ebebeb;
-    selection-background-color: #2f6b1a;
-    selection-color: #ffffff;
-}
-QCalendarWidget QWidget#navigationBar { background: #2c2c33; }
-QMenu { background: #24242a; color: #ebebeb; }
 """
 
 
@@ -1880,8 +1871,9 @@ class StopEditDialog(QDialog):
     the widget), sharing the bubble's bypass/stays-on-top flags so it can
     never sink behind the always-on-top widget, and parked right BELOW
     the widget (position_below) so it is instantly reachable. Each time
-    field keeps full keyboard editing and gains ▲/▼ steppers that nudge
-    it ±1 minute per click (hold to ramp).
+    field shows HH:mm only — the timer is always for today — keeps full
+    keyboard editing and gains ▲/▼ steppers that nudge it ±1 minute per
+    click (hold to ramp, rolling over the hour).
     """
 
     STEP_SECONDS = 60      # one ▲/▼ click = one minute
@@ -1950,10 +1942,13 @@ class StopEditDialog(QDialog):
         self.adjustSize()   # geometry must be final before position_below()
 
     def _time_edit(self, value: datetime) -> QDateTimeEdit:
-        """Dark editable field — type any date/time, 📅 opens a calendar."""
+        """
+        Dark editable field showing HH:mm only — the timer is always
+        for today, so dates are noise (a session crossing midnight
+        simply rolls into tomorrow under the hood).
+        """
         editor = QDateTimeEdit(QDateTime(value), self)
-        editor.setCalendarPopup(True)
-        editor.setDisplayFormat('yyyy-MM-dd HH:mm')
+        editor.setDisplayFormat('HH:mm')
         # the tiny native spin arrows are replaced by the fat ▲/▼ pair
         editor.setButtonSymbols(QDateTimeEdit.NoButtons)
         return editor

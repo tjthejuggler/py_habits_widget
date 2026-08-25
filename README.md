@@ -376,9 +376,12 @@ How it works on this KDE/Wayland machine (`auto_detect.py`):
     "running mm:ss" subtitle, and ✓ Stop timer / Keep running buttons.
   - **▲/▼ minute steppers** — each time field carries a fat up/down pair
     (the tiny native spin arrows are hidden); one click nudges the time
-    ±1 minute, holding auto-repeats to ramp. The fields stay fully
-    editable by typing (calendar popup included), and the end still can
-    never precede the start — it bumps along automatically.
+    ±1 minute (rolling over the hour), holding auto-repeats to ramp. The
+    fields stay fully editable by typing, and the end still can never
+    precede the start — it bumps along automatically.
+  - **Time-only fields** *(2026-08-25)* — the popup shows `HH:mm` only, no
+    dates: the timer is always for today (a session crossing midnight
+    simply keeps rolling into tomorrow under the hood).
   - Smoke-tested in `pc_widget_smoke_test.py` §[4b]: flags, translucency,
     below-widget centered placement, on-screen containment, ±1-minute
     steps, start-past-end bumping, manual typing, cancel-keeps-running.
