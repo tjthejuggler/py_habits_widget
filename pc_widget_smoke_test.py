@@ -689,6 +689,44 @@ def main() -> int:
     bubble.cancel_timer('Meditation')
     bubble.cancel_timer('Reading')
 
+    # ── center circle on the Wayland (compositor-move) path ─────────────
+    # _begin_system_move() succeeds there; the old code fired the armed
+    # action on PRESS because the compositor grab eats the release —
+    # so a press-then-drag stopped every timer. The drag must now be
+    # recognised from move events BEFORE any system move is started.
+    print('[5c] circle click vs drag on the compositor-move path')
+    bubble.start_timer('Meditation')
+    bubble.start_timer('Reading')
+    real_sysmove = bubble._begin_system_move
+    bubble._begin_system_move = lambda: True
+    try:
+        bubble.mousePressEvent(bub_ev(QEvent.MouseButtonPress, Qt.LeftButton,
+                                      Qt.LeftButton, gp))
+        check('Wayland-path press does not stop the timers yet',
+              len(bubble.timers) == 2
+              and bubble._pending_core_action is not None)
+        bubble.mouseMoveEvent(QMouseEvent(QEvent.MouseMove,
+                                          QPointF(c.x() + 30, c.y()),
+                                          QPointF(700, 700),
+                                          Qt.NoButton, Qt.LeftButton,
+                                          Qt.NoModifier))
+        check('Wayland-path drag cancels the pending stop-all',
+              bubble._pending_core_action is None
+              and bubble._drag_offset is None)   # compositor owns the move
+        bubble.mouseReleaseEvent(bub_ev(QEvent.MouseButtonRelease,
+                                        Qt.LeftButton, Qt.NoButton, gp))
+        check('Wayland-path drag never stops the timers',
+              len(bubble.timers) == 2)
+        # a quick click (no wandering) must still stop every timer
+        bubble.mousePressEvent(bub_ev(QEvent.MouseButtonPress, Qt.LeftButton,
+                                      Qt.LeftButton, gp))
+        bubble.mouseReleaseEvent(bub_ev(QEvent.MouseButtonRelease,
+                                        Qt.LeftButton, Qt.NoButton, gp))
+        check('Wayland-path quick click stops every timer',
+              len(bubble.timers) == 0)
+    finally:
+        bubble._begin_system_move = real_sysmove
+
     # ── stats module + center-bubble tooltip ───────────────────────────
     print('[6] stats + bubble tooltip')
     from pc_widget_stats import HabitStats as Stats
@@ -1507,6 +1545,56 @@ def main() -> int:
     check('monitor thread exits on stop', not mon._thread.is_alive())
     _os.close(r2)
     _os.close(w2)
+
+    # ── circle menu opens the tail bridge dashboard ─────────────────────
+    print('[10] tail bridge dashboard menu entry')
+    import types as _types
+    from pc_bubble_widget import TAIL_DASHBOARD_URL, open_tail_dashboard
+    check('dashboard URL points at the tail bridge',
+          TAIL_DASHBOARD_URL == 'http://localhost:8001/')
+
+    spawned = []
+
+    def _fake_popen(argv, **kw):
+        spawned.append((argv, kw))
+
+    _real_sub = widget_mod.subprocess
+    widget_mod.subprocess = _types.SimpleNamespace(Popen=_fake_popen,
+                                                   DEVNULL=-3)
+    try:
+        open_tail_dashboard()
+    finally:
+        widget_mod.subprocess = _real_sub
+    check('menu action opens the dashboard via xdg-open',
+          spawned and spawned[0][0] == ['xdg-open',
+                                        'http://localhost:8001/'])
+    check('wayland flag injected for the custom firefox build',
+          spawned and spawned[0][1].get('env', {}).get(
+              'MOZ_ENABLE_WAYLAND') == '1')
+
+    # xdg-open unavailable → QDesktopServices fallback
+    opened = []
+
+    class _FakeDesktopServices:
+        @staticmethod
+        def openUrl(url):
+            opened.append(url.toString())
+
+    def _raise_popen(argv, **kw):
+        raise OSError('no xdg-open')
+
+    _real_sub = widget_mod.subprocess
+    _real_ds = widget_mod.QDesktopServices
+    widget_mod.subprocess = _types.SimpleNamespace(Popen=_raise_popen,
+                                                   DEVNULL=-3)
+    widget_mod.QDesktopServices = _FakeDesktopServices
+    try:
+        open_tail_dashboard()
+    finally:
+        widget_mod.subprocess = _real_sub
+        widget_mod.QDesktopServices = _real_ds
+    check('falls back to QDesktopServices when xdg-open is missing',
+          opened == ['http://localhost:8001/'])
 
     bubble.close()
     app.quit()

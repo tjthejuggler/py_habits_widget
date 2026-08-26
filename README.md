@@ -979,3 +979,45 @@ count) — any future "stopped working" report is now readable from
 the log alone. Smoke test `[8]` gained heartbeat-semantics and
 watchdog stale/fresh checks (199 checks, all passing); decision
 recorded as an ADR in the code graph.
+
+## PC Bubble Widget — Circle Menu: Tail Bridge Dashboard (2026-08-26)
+
+Right-clicking the circle now has a **Tail bridge dashboard…** entry
+(between *Today's history…* and *Settings…*) that opens
+`http://localhost:8001/` in the system browser. The URL lives in
+`TAIL_DASHBOARD_URL` and the opener is a module-level seam
+(`open_tail_dashboard`) so the smoke test can intercept it — section
+`[10]` asserts the URL, the spawn, and the fallback without actually
+launching a browser (202 checks, all passing).
+
+### Follow-up (same day): Wayland drags of the grown circle stopped every timer
+
+Dragging the bubble when the center circle is grown (multiple timers)
+stopped all timers — the regression was Wayland-only:
+`_arm_core_action` used to call `startSystemMove()` at press and then
+fire the armed action *immediately* (the compositor's move grab eats
+the release, so waiting for it was thought impossible). That
+press-time shortcut meant the stop-all ran before any drag could be
+recognised. Now the press only arms the action; the system move is
+started from `mouseMoveEvent` once the pointer crosses
+`DRAG_THRESHOLD` (calling `startSystemMove()` from a move event is
+legal — the still-held button provides the serial, the same trick the
+squares use). A press that never wanders past the threshold still
+fires on release, so quick clicks behave exactly as before. Smoke test
+`[5c]` fakes the compositor-move path and pins all four behaviours
+(206 checks, all passing).
+
+The first cut used `QDesktopServices.openUrl` — and silently did
+nothing on this machine. Root cause, traced live: the default browser
+is a custom Firefox build (`/opt/firefox132`, registered via a
+`userapp-Firefox-*.desktop` handler) whose **X11 startup dies with
+"cannot open display"** when spawned from terminal-launched processes.
+Every step of the plain chain reports success (`openUrl` → True,
+`xdg-open` → exit 0) while no browser appears. With
+`MOZ_ENABLE_WAYLAND=1` in the child environment firefox hands the URL
+to the already-running instance instead — so the opener now spawns
+`xdg-open` with that flag injected (harmless for non-Mozilla handlers)
+and keeps `QDesktopServices` as the fallback when `xdg-open` is
+missing. NB: the same stale-handler quirk silently breaks link-opening
+for *any* app on this system that goes through `xdg-open` without the
+flag.

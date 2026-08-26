@@ -35,10 +35,10 @@ import time
 from datetime import datetime, timedelta
 
 from PyQt5.QtCore import (Qt, QTimer, QPoint, QPointF, QRect, QRectF,
-                          QDateTime)
+                          QDateTime, QUrl)
 from PyQt5.QtNetwork import QLocalSocket, QLocalServer
 from PyQt5.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QPen,
-                         QFontMetrics, QCursor, QRegion)
+                         QFontMetrics, QCursor, QRegion, QDesktopServices)
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QSystemTrayIcon, QMenu, QAction, QToolTip,
     QDialog, QDateTimeEdit, QDialogButtonBox, QGridLayout, QLabel,
@@ -66,6 +66,35 @@ TAIL_ICON = os.path.join(SCRIPT_DIR, 'icons', 'tail_icon.png')
 STATE_FILE = os.path.expanduser('~/.config/pc_bubble_widget/state.json')
 INSTANCE_KEY = 'pc-bubble-widget-singleton'
 ICON_SET_DIR = os.path.join(SCRIPT_DIR, 'icons', 'transparentglasshd')
+
+
+TAIL_DASHBOARD_URL = 'http://localhost:8001/'
+
+
+def open_tail_dashboard():
+    """
+    Circle right-click → 'Tail bridge dashboard…'. Module-level seam so
+    the smoke test can intercept the URL instead of opening a browser.
+
+    Spawns xdg-open with MOZ_ENABLE_WAYLAND=1 rather than calling
+    QDesktopServices directly: the default browser here is a custom
+    Firefox build whose X11 startup dies with 'cannot open display'
+    when spawned from terminal-launched processes — every step of the
+    plain chain reports success while no browser appears. The Wayland
+    flag makes firefox hand the URL to the running instance instead
+    (harmless for non-Mozilla handlers). QDesktopServices remains as
+    the fallback when xdg-open is unavailable.
+    """
+    env = dict(os.environ, MOZ_ENABLE_WAYLAND='1')
+    try:
+        subprocess.Popen(
+            ['xdg-open', TAIL_DASHBOARD_URL], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        return
+    except OSError:
+        pass
+    QDesktopServices.openUrl(QUrl(TAIL_DASHBOARD_URL))
 
 
 def menu_icon(png_name, *theme_names):
@@ -1535,20 +1564,21 @@ class BubbleWidget(QWidget):
         as a click if the button comes back up without the pointer
         wandering past DRAG_THRESHOLD — press-then-drag moves the whole
         widget instead of stopping every timer (same click-vs-drag rule
-        the squares use). Wayland: the compositor's move grab eats the
-        release event, so there the action fires on press (the
-        historical behaviour) after handing the move to the compositor.
+        the squares use). The system move is NOT started here: on
+        Wayland the compositor's grab would eat the release, and the
+        old press-time shortcut (fire the action immediately, then hand
+        the move to the compositor) stopped every timer even when the
+        press turned into a drag. Instead the drag begins in
+        mouseMoveEvent once the threshold is crossed — calling
+        startSystemMove() from a move event is legal (the still-held
+        button provides the serial; the squares already rely on it).
         """
         self._hide_tooltip()
         self._hover_set.clear()
         self._leave_timer.stop()
-        if self._begin_system_move():
-            self._drag_offset = None
-            action()
-            return
         self._pending_core_action = action
         self._core_press = QCursor.pos()
-        self._drag_offset = QCursor.pos() - self.frameGeometry().topLeft()
+        self._drag_offset = None    # a drag starts only past the threshold
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
@@ -1583,14 +1613,17 @@ class BubbleWidget(QWidget):
             self.window().open_bubble_menu(self.mapToGlobal(e.pos()))  # type: ignore[attr-defined]
 
     def mouseMoveEvent(self, e):
+        if (self._pending_core_action is not None
+                and e.buttons() & Qt.LeftButton
+                and (e.globalPos() - self._core_press).manhattanLength()
+                > DRAG_THRESHOLD):
+            # the press on the circle / a chip became a drag — cancel
+            # the pending click action (stop-all etc.) and hand the
+            # move to the compositor (Wayland) or the offset drag (X11)
+            self._pending_core_action = None
+            self._core_press = None
+            self.begin_widget_drag()
         if self._drag_offset is not None and e.buttons() & Qt.LeftButton:
-            # the press began on the circle / one of its chips: once
-            # the pointer wanders past the threshold it's a widget
-            # drag — cancel the pending click action (stop-all etc.)
-            if (self._pending_core_action is not None
-                    and (e.globalPos() - self._core_press).manhattanLength()
-                    > DRAG_THRESHOLD):
-                self._pending_core_action = None
             self.move(e.globalPos() - self._drag_offset)
             self._save_state_throttled()
             return
@@ -2216,6 +2249,9 @@ class PcBubbleApp:
         act = menu.addAction("Today's history…", self.open_history)
         act.setIcon(menu_icon('clock3.png', 'document-open-recent',
                               'view-calendar'))
+        act = menu.addAction('Tail bridge dashboard…', open_tail_dashboard)
+        act.setIcon(menu_icon('globe.png', 'applications-internet',
+                              'internet-web-browser'))
         act = menu.addAction('Settings…', self.open_settings)
         act.setIcon(menu_icon('gears1_sc44.png', 'preferences-system',
                               'configure'))
