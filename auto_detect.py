@@ -4,7 +4,7 @@ auto_detect — window-activity auto start/stop for habit timers.
 Right-click a habit square → "Auto-detect window…" lists every OPEN
 window type (deduplicated by app class — four VSCode windows show up
 as a single "code" entry). Pick one and the habit's timer starts by
-itself whenever you type or click in that app, and stops when you
+itself whenever you TYPE in that app, and stops when you
 
   * cancel it manually (click the square — auto-start then stays off
     until you leave that window once, so it can't fight you), or
@@ -19,15 +19,26 @@ Backends (probed in this order, silent no-op when none fits):
   * KDE/Wayland: a tiny KWin script (loaded via DBus, same trick as
     the keep-above script) pushes window-activation and minimize
     events to a DBus service this module registers; window listing
-    uses a one-shot KWin script the same way.
+    uses a one-shot KWin script the same way. A 30 s heartbeat in
+    the watcher feeds a watchdog that reinstalls the script when the
+    pushes stop — a loaded-but-STOPPED script is otherwise invisible
+    to isScriptLoaded and auto-detect silently goes blind.
   * X11: wmctrl -lx for the window list, xdotool polling (2 s) for
     the active window's class.
 
-"Typing or clicking" is detected by reading the evdev devices
+"Typing" is detected by reading the evdev devices
 (/dev/input/event*) in a background thread — works on Wayland where
 global input hooks don't exist; requires the user to be in the
 `input` group (checked at runtime; without it the idle-stop rule is
-disabled and focus alone drives the timer). Presses are stamped with
+disabled and focus alone drives the timer). Only KEYBOARD presses
+(KEY_* event codes; mouse/touch buttons are BTN_* codes and never
+qualify) can START a timer — clicks kept sneaking past the
+"press inside the window" rule (the second click of a double-click
+maximize, a submit click that closes a dialog and re-focuses the
+mapped window behind it), so clicks were demoted to plain activity:
+they still refresh the idle clock (a running auto timer is not
+stopped while the mouse works) but they can never start one.
+Presses are stamped with
 the KERNEL event timestamp (each fd is switched to CLOCK_MONOTONIC —
 the clock behind time.monotonic() — via EVIOCSCLOCKID, because evdev
 defaults to wall-clock stamps), never with "when our thread read the
@@ -82,6 +93,31 @@ NOISE_CLASSES = {
 }
 OWN_CAPTION_PREFIX = 'Tail PC Widget'   # our bubble/flash/tip windows
 
+
+def _diag_log(message):
+    """
+    Best-effort append-only diagnostics (CONFIG_DIR/auto_detect.log,
+    capped at 256 KB). Auto-detect's failure modes are all "works at
+    first, silently goes blind hours later" — without a trace the only
+    symptom is "triggers stopped working". Never raises.
+    """
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        path = os.path.join(CONFIG_DIR, 'auto_detect.log')
+        try:
+            if os.path.getsize(path) > 262144:
+                with open(path, 'rb') as f:
+                    tail = f.read()[131072:]
+                with open(path, 'wb') as f:
+                    f.write(tail)
+        except OSError:
+            pass
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write('{} {}\n'.format(
+                time.strftime('%Y-%m-%d %H:%M:%S'), message))
+    except OSError:
+        pass
+
 # KWin watcher script: pushes the active window (class, caption,
 # minimized, REASON) whenever activation/minimize state changes — and
 # since v2, whenever a window's CAPTION changes too: title rules
@@ -92,9 +128,18 @@ OWN_CAPTION_PREFIX = 'Tail PC Widget'   # our bubble/flash/tip windows
 # inside the window" requirement — editors rename their window all the
 # time (dirty marker, tab switches, AI edits) and each rename used to
 # invalidate the user's latest keypress, silently deferring auto-start
-# on busy windows (the "works sometimes, not always" bug).
+# on busy windows (the "works sometimes, not always" bug). v4 added a
+# 30 s heartbeat so the Python watchdog can tell a LIVE script from a
+# loaded-but-stopped one (isScriptLoaded returns true for both — the
+# "triggers stop working once the widget sat unused for hours" bug).
+# v4 taught a hard lesson: KWin's engine exposes QTimer PROPERTY-style
+# — setInterval() does not exist, and calling it throws, which makes
+# KWin DISCARD the whole script (hooks gone, isScriptLoaded false).
+# v5 sets the interval property directly and wraps the timer setup in
+# try/catch so a timer-less engine degrades to event pushes only.
 # Bump _V in the filename to force KWin to reload changed script content.
-WATCH_V = 3
+WATCH_V = 5
+WATCH_HEARTBEAT_MS = 30000
 WATCH_SCRIPT_NAME = 'pyhabits_watch_v{}'.format(WATCH_V)
 WATCH_JS = '''
 function push(w, reason) {
@@ -113,6 +158,18 @@ workspace.windowActivated.connect(function(w) { push(w, "activated"); });
 workspace.windowAdded.connect(hook);
 workspace.windowList().forEach(hook);
 push(workspace.activeWindow, "activated");
+// v5 heartbeat — placed LAST on purpose: if the timer setup ever
+// fails on some KWin build, everything above has already connected
+// and the watcher still works; Python just never sees a heartbeat
+// and stays on the isScriptLoaded-only watchdog rule. NB: this
+// engine exposes QTimer PROPERTY-style — setInterval() does not
+// exist and calling it made KWin discard the whole v4 script.
+try {
+    var hb = new QTimer();
+    hb.interval = @H@;
+    hb.timeout.connect(function() { push(workspace.activeWindow, "heartbeat"); });
+    hb.start();
+} catch (e) { /* no timer here — event pushes only */ }
 '''
 
 # One-shot KWin script: dumps every window's (class, caption) as JSON
@@ -139,34 +196,44 @@ EV_KEY_BIT = 0x02               # keyboards, mice, touchpads all set this
 _EVDEV_EVENT = struct.Struct('<QQHHi')
 EVDEV_EV_KEY = 0x01             # key/button events (movement is EV_REL/EV_ABS)
 EVDEV_KEY_DOWN = 1              # value 1 = press (0 = release, 2 = autorepeat)
+EVDEV_KEY_CODE_MAX = 0x100      # KEY_* keyboard codes live strictly below
+                                # this line; BTN_* (mouse/touch/stylus
+                                # buttons) start at 0x100 — only KEY_*
+                                # counts as "typing" for auto-start
 
 
 def _buffer_times(data: bytes):
     """
-    (last_event_ts, last_press_ts) for an evdev chunk: the kernel's
+    (last_event_ts, last_key_ts) for an evdev chunk: the kernel's
     CLOCK_MONOTONIC timestamps (same clock as time.monotonic()) of the
-    newest event and of the newest key/button PRESS — None where the
-    chunk holds none. Mouse movement, releases and autorepeat never
-    produce a press timestamp; only a real press counts as
-    "interacting with the window".
+    newest event and of the newest KEYBOARD press — None where the
+    chunk holds none. Mouse movement, releases, autorepeat and mouse/
+    touch BUTTON clicks never produce a key timestamp; only a real
+    KEY_* press counts as "typing in the window". Clicks were demoted
+    from triggers on purpose: a click can land legitimately AFTER the
+    window became active (the second click of a double-click maximize,
+    a submit click that closes a dialog and re-focuses the mapped
+    window behind it), so no ordering rule could ever separate a
+    "starting" click from a "managing windows" click — typing can.
 
     The timestamps come from the KERNEL, not from when our thread got
     around to reading the device. That distinction is what makes the
-    "press landed INSIDE the window" rule race-free — see
+    "key landed INSIDE the window" rule race-free — see
     InputActivityMonitor._loop.
     """
     size = _EVDEV_EVENT.size
     last = None
-    press = None
+    key = None
     for off in range(0, len(data) - size + 1, size):
-        sec, usec, ev_type, _, value = _EVDEV_EVENT.unpack_from(data, off)
+        sec, usec, ev_type, code, value = _EVDEV_EVENT.unpack_from(data, off)
         ts = sec + usec / 1e6
         if last is None or ts > last:
             last = ts
-        if ev_type == EVDEV_EV_KEY and value == EVDEV_KEY_DOWN:
-            if press is None or ts > press:
-                press = ts
-    return last, press
+        if (ev_type == EVDEV_EV_KEY and value == EVDEV_KEY_DOWN
+                and code < EVDEV_KEY_CODE_MAX):
+            if key is None or ts > key:
+                key = ts
+    return last, key
 
 
 class InputActivityMonitor:
@@ -189,10 +256,11 @@ class InputActivityMonitor:
 
     def __init__(self):
         self.last_activity = time.monotonic()
-        # last key/button DOWN (movement never counts); carries the
+        # last KEYBOARD key DOWN (mouse buttons and movement never
+        # count — typing is the only auto-start trigger); carries the
         # press's KERNEL CLOCK_MONOTONIC timestamp, not when our
         # thread read it — see _loop for why that is load-bearing
-        self.last_press = 0.0
+        self.last_key = 0.0
         self.available = False
         # None = not yet verified, True = kernel stamps are trusted
         # CLOCK_MONOTONIC, False = incomparable clock → read-time
@@ -201,6 +269,7 @@ class InputActivityMonitor:
         self.rescan_interval = self.RESCAN_SECONDS
         self._stop_evt = threading.Event()
         self._thread = None
+        self.device_count = 0         # diagnostics: watched-device count
 
     def start(self):
         probe = self._scan_devices()
@@ -234,6 +303,9 @@ class InputActivityMonitor:
             path = os.path.join('/dev/input', name)
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
                 buf = bytearray(4)
                 fcntl.ioctl(fd, EVIOCGBIT_EVTYPE, buf, True)
                 if buf[0] & EV_KEY_BIT:
@@ -251,70 +323,82 @@ class InputActivityMonitor:
                 else:
                     os.close(fd)
             except OSError:
-                continue
+                # a half-probed device must never leak its fd — the
+                # rescan runs every 30 s for the process's whole life
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         return devices
 
     def _loop(self):
         fds = {}                        # fd -> device path
         next_rescan = 0.0               # scan immediately on entry
-        while not self._stop_evt.is_set():
-            now = time.monotonic()
-            if now >= next_rescan or not fds:
-                next_rescan = now + self.rescan_interval
-                self._merge_scan(fds)
-            if not fds:
-                self._stop_evt.wait(1.0)    # nothing to watch — retry
-                continue
-            try:
-                ready, _, _ = select.select(list(fds), [], [], 1.0)
-            except (OSError, ValueError):
-                # an fd went bad underneath us — rebuild, don't die
-                self._close_all(fds)
-                continue
-            for fd in ready:
+        try:
+            while not self._stop_evt.is_set():
+                now = time.monotonic()
+                if now >= next_rescan or not fds:
+                    next_rescan = now + self.rescan_interval
+                    self._merge_scan(fds)
+                if not fds:
+                    self._stop_evt.wait(1.0)    # nothing to watch — retry
+                    continue
                 try:
-                    data = os.read(fd, 8192)
-                    if data:
-                        # stamp with the KERNEL event time, not read
-                        # time. The raising press and the window's
-                        # activation signal travel two independent
-                        # paths (this thread vs KWin → DBus → the Qt
-                        # main thread); stamping at read time made
-                        # which landed first a pure scheduler race,
-                        # and whenever the DBus side won, the press
-                        # that merely RAISED the window (alt-tab key,
-                        # taskbar click) counted as "interacting with
-                        # the window" — auto-start fired on a mere
-                        # toggle to the window. The kernel stamps the
-                        # press before the window manager can even see
-                        # it, and focus.changed_at is only set once the
-                        # activation has reached us, so
-                        # press_ts <= changed_at holds for the raising
-                        # press BY CONSTRUCTION; a genuine press inside
-                        # the window (a human reaction time later)
-                        # still beats it.
-                        last_ts, press_ts = _buffer_times(data)
-                        now = time.monotonic()
-                        if self._ts_ok is None and last_ts is not None:
-                            # one-time clock-domain check: only trust
-                            # kernel stamps when they actually live in
-                            # the monotonic clock (EVIOCSCLOCKID worked)
-                            self._ts_ok = abs(last_ts - now) < 5.0
-                        if self._ts_ok is not False:
-                            self.last_activity = (last_ts
-                                                  if last_ts is not None
-                                                  else now)
-                            if press_ts is not None:
-                                self.last_press = press_ts
-                        else:
-                            # incomparable clock — old read-time
-                            # stamping (rare; keeps the feature alive)
-                            self.last_activity = now
-                            if press_ts is not None:
-                                self.last_press = now
-                except OSError:         # device vanished — drop it
-                    self._drop(fds, fd)
-        self._close_all(fds)
+                    ready, _, _ = select.select(list(fds), [], [], 1.0)
+                except (OSError, ValueError):
+                    # an fd went bad underneath us — rebuild, don't die
+                    self._close_all(fds)
+                    continue
+                for fd in ready:
+                    try:
+                        data = os.read(fd, 8192)
+                        if data:
+                            # stamp with the KERNEL event time, not read
+                            # time (the raising keystroke and the window's
+                            # activation signal travel two independent
+                            # paths — this thread vs KWin → DBus → the Qt
+                            # main thread — and read-time stamping made
+                            # which landed first a scheduler race). The
+                            # kernel stamps the keystroke before the
+                            # window manager can even see it, and
+                            # focus.changed_at is only set once the
+                            # activation has reached us, so the alt-tab
+                            # keystroke that RAISED the window always
+                            # compares older than changed_at BY
+                            # CONSTRUCTION; a genuine keystroke inside the
+                            # window (a human reaction time later) still
+                            # beats it. Mouse buttons never reach last_key
+                            # at all — see _buffer_times.
+                            last_ts, key_ts = _buffer_times(data)
+                            now = time.monotonic()
+                            if self._ts_ok is None and last_ts is not None:
+                                # one-time clock-domain check: only trust
+                                # kernel stamps when they actually live in
+                                # the monotonic clock (EVIOCSCLOCKID worked)
+                                self._ts_ok = abs(last_ts - now) < 5.0
+                            if self._ts_ok is not False:
+                                self.last_activity = (last_ts
+                                                      if last_ts is not None
+                                                      else now)
+                                if key_ts is not None:
+                                    self.last_key = key_ts
+                            else:
+                                # incomparable clock — old read-time
+                                # stamping (rare; keeps the feature alive)
+                                self.last_activity = now
+                                if key_ts is not None:
+                                    self.last_key = now
+                    except OSError:     # device vanished — drop it
+                        self._drop(fds, fd)
+        except Exception as exc:
+            # a dead input thread is the other half of "triggers stop
+            # working after a while" — never let it die without a trace
+            _diag_log('input monitor CRASHED: {!r}'.format(exc))
+            raise
+        finally:
+            _diag_log('input monitor thread exited ({} devices watched)'
+                      .format(len(fds)))
+            self._close_all(fds)
 
     def _merge_scan(self, fds):
         """Add devices that appeared, drop paths that disappeared."""
@@ -328,6 +412,17 @@ class InputActivityMonitor:
         for fd, path in list(fds.items()):
             if path not in fresh:
                 self._drop(fds, fd)
+        now_paths = set(fds.values())
+        if now_paths != watched:
+            # device churn is normal (BT reconnects, resume) but the
+            # log must show it — a keyboard that vanished and never
+            # came back is a classic silent-blindness cause
+            added = ' '.join('+' + p for p in sorted(now_paths - watched))
+            removed = ' '.join('-' + p for p in sorted(watched - now_paths))
+            _diag_log('input devices {} → {}: {}'.format(
+                len(watched), len(now_paths),
+                ' '.join(x for x in (added, removed) if x)))
+        self.device_count = len(now_paths)
 
     @staticmethod
     def _drop(fds, fd):
@@ -407,6 +502,12 @@ class _KWinBackend(QObject):
     the moment KWin reappears on the bus, and a slow watchdog polls
     `isScriptLoaded` and reinstalls it if it went missing. Reinstalling
     re-pushes the current active window, so state re-syncs itself.
+    The v5 script additionally pings a heartbeat every 30 s: once a
+    heartbeat has arrived, the watchdog treats push silence longer
+    than two intervals as "script stopped while still loaded" and
+    reinstalls it — isScriptLoaded alone cannot see that failure mode
+    (the "auto-detect goes blind after the widget sat unused for
+    hours" bug).
     """
 
     WATCHDOG_MS = 60000
@@ -417,6 +518,12 @@ class _KWinBackend(QObject):
         self.active_caption = ''    # title rules match against this
         self.active_minimized = False
         self.focus = _FocusTracker()
+        # liveness bookkeeping for the watchdog: ANY watcher push
+        # stamps last_push_at; the script's 30 s heartbeat pings (v4)
+        # flip _heartbeat_seen, after which push silence means the
+        # script died even though KWin still lists it as loaded
+        self.last_push_at = time.monotonic()
+        self._heartbeat_seen = False
         self._bus = QDBusConnection.sessionBus()
         self._enum_cb = None
         self._enum_timer = QTimer(self)
@@ -471,9 +578,31 @@ class _KWinBackend(QObject):
                             'pyhabits_watch_v{}'.format(old_v))
         self._scripting('loadScript', watch_js, WATCH_SCRIPT_NAME)
         self._scripting('start')    # script pushes active window on load
+        _diag_log('watcher script v{} installed'.format(WATCH_V))
+        self._heartbeat_seen = False   # demand fresh heartbeat proof
 
     def _watchdog_tick(self):
-        """Reinstall the watcher script if KWin no longer has it."""
+        """
+        Reinstall the watcher script when KWin no longer has it — or
+        when it stopped PUSHING. isScriptLoaded cannot see the second
+        failure mode: KWin keeps a STOPPED script "loaded" (script
+        engine crash, scripting-console stop, internal Plasma
+        cleanup), and from then on no active-window push ever arrives
+        again — auto-detect goes blind on the window side while
+        everything else looks alive. The v5 script pings a heartbeat
+        every WATCH_HEARTBEAT_MS; once a heartbeat has been seen, a
+        push silence longer than two intervals means the script is
+        dead even though it is still 'loaded'.
+        """
+        now = time.monotonic()
+        if (self._heartbeat_seen
+                and now - self.last_push_at
+                > 2 * WATCH_HEARTBEAT_MS / 1000):
+            _diag_log('watchdog: no pushes for {:.0f}s '
+                      '(script stopped while loaded?) — reinstalling'
+                      .format(now - self.last_push_at))
+            self._install_watch_script()
+            return
         msg = QDBusMessage.createMethodCall(
             'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting',
             'isScriptLoaded')
@@ -485,6 +614,8 @@ class _KWinBackend(QObject):
         if reply.type() == QDBusMessage.ReplyMessage:
             args = reply.arguments()
             if args and not args[0]:
+                _diag_log('watchdog: script no longer loaded — '
+                          'reinstalling')
                 self._install_watch_script()
 
     # ── window enumeration (async — arrives via DBus) ────────────────────
@@ -526,11 +657,17 @@ class _KWinBackend(QObject):
         # the window" requirement — the user never left the window just
         # because it renamed itself. 'activated' always re-arms: a new
         # window took focus, so the press that raised it may not count
-        # as interacting with it.
+        # as interacting with it. 'heartbeat' (the v5 watcher's 30 s
+        # liveness ping) refreshes the tracked state like 'caption' —
+        # no re-arm — and proves the script is alive. ANY push stamps
+        # last_push_at, the watchdog's death detector.
         self.active_class = cls or None
         self.active_caption = caption or ''
         self.active_minimized = bool(minimized)
-        if reason != 'caption':
+        self.last_push_at = time.monotonic()
+        if reason == 'heartbeat':
+            self._heartbeat_seen = True
+        if reason not in ('caption', 'heartbeat'):
             self.focus.update(cls, bool(minimized), caption,
                               force=(reason == 'activated'))
 
@@ -685,11 +822,15 @@ class AutoDetectController(QObject):
     whether each mapped habit's timer should run:
 
       run  ⇔  target window is the ACTIVE window (not minimized)
-               AND a key/button press landed INSIDE it after it became
-               active — mouse movement, releases, and the input that
-               merely RAISED the window (alt-tab, taskbar click,
-               cycling its icon) never start the timer — and keeps
-               running while input continues within `idle_seconds`.
+               AND a KEYSTROKE landed INSIDE it after it became
+               active — mouse movement, releases, CLICKS of any kind
+               (buttons never qualify: the second click of a
+               double-click maximize or a submit click that re-focuses
+               the mapped window land legitimately after activation),
+               and the input that merely RAISED the window (alt-tab,
+               taskbar click, cycling its icon) never start the
+               timer — and keeps running while input continues within
+               `idle_seconds`.
 
     Timers the controller started itself it also stops itself; timers
     the user started manually are never auto-stopped. A manual stop
@@ -740,6 +881,7 @@ class AutoDetectController(QObject):
         self._input = InputActivityMonitor()
         self._tick_timer = QTimer(self)
         self._tick_timer.timeout.connect(self._tick)
+        self._last_alive_log = 0.0     # diagnostics: _tick liveness
         self._load_config()
 
     # ── lifecycle ────────────────────────────────────────────────────────
@@ -753,6 +895,12 @@ class AutoDetectController(QObject):
             self._on_info('auto-detect: no input devices — '
                           'idle stop disabled')
         self._tick_timer.start(self.TICK_MS)
+        _diag_log('controller started: {} mappings, backend={}, '
+                  'input available={}'.format(
+                      len(self._mappings),
+                      type(self._backend).__name__
+                      if self._backend is not None else None,
+                      self._input.available))
 
     def stop(self):
         self._tick_timer.stop()
@@ -968,31 +1116,47 @@ class AutoDetectController(QObject):
                     time.monotonic(),
                     self._backend.focus.changed_at
                     if self._backend is not None else 0.0)
-                # the stop click itself must not count as the press
+                # input at stop time must not count as the keystroke
                 # that re-qualifies the window (same rule as our own
-                # auto-stops)
+                # auto-stops); clicks can't anyway — keys only
                 self._auto_stopped_at[habit] = time.monotonic()
 
     # ── the state machine ────────────────────────────────────────────────
 
     def _tick(self):
+        now = time.monotonic()
+        if now - self._last_alive_log >= 300.0:
+            # periodic liveness snapshot: "triggers stopped working
+            # after hours" becomes diagnosable from the log alone — a
+            # stale cls means the KWin watcher died, a growing idle
+            # means the input monitor went blind, a missing line means
+            # _tick itself stopped firing
+            self._last_alive_log = now
+            _diag_log('tick-alive: cls={} idle={:.0f}s key_age={:.0f}s '
+                      'devs={} mappings={}'.format(
+                          self._backend.active_class
+                          if self._backend is not None else None,
+                          self._input.idle_seconds(),
+                          now - self._input.last_key,
+                          self._input.device_count,
+                          len(self._mappings)))
         if not self._mappings or self._backend is None:
             return
         cls = (self._backend.active_class or '').casefold()
         focused_ok = bool(cls) and not self._backend.active_minimized
         user_active = (self._input.idle_seconds() <= self._idle_seconds
                        if self._input.available else True)
-        # a real press (key down / button down) must land INSIDE the
-        # focused window, AFTER it became active: mouse movement,
-        # button releases and the press that merely raised the window
-        # (alt-tab, taskbar click, cycling its icon) never satisfy
-        # this. last_press carries the press's KERNEL timestamp, so
-        # the raising press — stamped by the kernel before KWin could
-        # react — always compares older than changed_at (stamped only
-        # once the activation reached us); no thread-scheduling race
-        # can flip that order
+        # a KEYBOARD press must land INSIDE the focused window, AFTER
+        # it became active: mouse movement, button releases, CLICKS
+        # (buttons never reach last_key) and the keystroke that merely
+        # raised the window (alt-tab) never satisfy this. last_key
+        # carries the keystroke's KERNEL timestamp, so the raising
+        # keystroke — stamped by the kernel before KWin could react —
+        # always compares older than changed_at (stamped only once the
+        # activation reached us); no thread-scheduling race can flip
+        # that order
         interacted = (
-            self._input.last_press > self._backend.focus.changed_at
+            self._input.last_key > self._backend.focus.changed_at
             if self._input.available else True)
         known = self._habits()
         caption = getattr(self._backend, 'active_caption', '') or ''
@@ -1008,9 +1172,9 @@ class AutoDetectController(QObject):
                         # class (same app, another project): that
                         # window lost focus once, so auto re-arms
                         or self._backend.focus.changed_at > focus_at
-                        # or the stop simply aged out: a press after
-                        # it means the user is working in the window
-                        # again and the session should be back
+                        # or the stop simply aged out: a keystroke
+                        # after it means the user is working in the
+                        # window again and the session should be back
                         or time.monotonic() - stop_at
                         >= MANUAL_STOP_SUPPRESS_S):
                     self._suppress.pop(habit, None)
@@ -1031,11 +1195,11 @@ class AutoDetectController(QObject):
                     self._auto_stopped_at[habit] = time.monotonic()
                     self._on_stop(habit)
             else:
-                # resuming after OUR idle stop demands a real press
-                # AFTER that stop: mere mouse movement refreshes
-                # `user_active` and must NOT swallow the visible
-                # countdown before the user can click it
-                resumed = (self._input.last_press >
+                # resuming after OUR idle stop demands a keystroke
+                # AFTER that stop: mere mouse movement (or clicking)
+                # refreshes `user_active` and must NOT swallow the
+                # visible countdown before the user can click it
+                resumed = (self._input.last_key >
                            self._auto_stopped_at.get(habit, 0.0)
                            if self._input.available else True)
                 if (focused and user_active and interacted and resumed
@@ -1089,7 +1253,8 @@ def _fill_js(template):
     return (template
             .replace('@S@', DBUS_SERVICE)
             .replace('@P@', DBUS_PATH)
-            .replace('@I@', DBUS_IFACE))
+            .replace('@I@', DBUS_IFACE)
+            .replace('@H@', str(WATCH_HEARTBEAT_MS)))
 
 
 def _run(cmd):

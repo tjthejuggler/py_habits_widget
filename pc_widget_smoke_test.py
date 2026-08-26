@@ -1026,7 +1026,8 @@ def main() -> int:
         def __init__(self):
             self.available = True
             self.last_activity = 0.0
-            self.last_press = 0.0
+            self.last_key = 0.0
+            self.device_count = 0
 
         def idle_seconds(self):
             return time.monotonic() - self.last_activity
@@ -1052,7 +1053,7 @@ def main() -> int:
     # mouse movement afterwards is not a press
     ctrl._backend.active_class = 'code'
     ctrl._backend.focus.update('code', False, 'main.py — code')
-    ctrl._input.last_press = time.monotonic() - 0.02  # the raising click
+    ctrl._input.last_key = time.monotonic() - 0.02  # the raising click
     ctrl._input.last_activity = time.monotonic() - 0.5  # mouse moving now
     ctrl._tick()
     check('taskbar click / alt-tab raise does NOT auto-start',
@@ -1065,11 +1066,16 @@ def main() -> int:
     check('cycling same-class windows does NOT auto-start',
           'Meditation' not in running)
 
-    # a real key/button press landing inside the focused window starts it
+    # a keystroke landing inside the focused window starts it (typing
+    # is the ONLY trigger — clicks were demoted to non-triggering
+    # activity: the second click of a double-click maximize or a
+    # submit click that re-focuses the mapped window behind a dialog
+    # land legitimately after activation, so no rule could tell a
+    # "working" click from a "managing windows" click)
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._input.last_key = time.monotonic() - 1
     ctrl._tick()
-    check('pressing a key / clicking inside the window auto-starts',
+    check('typing inside the window auto-starts',
           'Meditation' in running)
 
     # switching away still auto-stops
@@ -1088,7 +1094,7 @@ def main() -> int:
     ctrl._backend.active_caption = 'main.py — code'
     ctrl._backend.focus.update('code', False, 'main.py — code')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic()        # press inside…
+    ctrl._input.last_key = time.monotonic()        # press inside…
     ctrl._input.last_activity = time.monotonic()
     # …then the window renames itself AFTER the press; the v3 backend
     # refreshes only the caption the rules match against
@@ -1126,7 +1132,7 @@ def main() -> int:
     # (press dated NOW: it must postdate the v3 block's auto-stop)
     ctrl.set_auto_enabled('Meditation', False)
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic()
+    ctrl._input.last_key = time.monotonic()
     ctrl._input.last_activity = time.monotonic()
     ctrl._tick()
     check('paused auto never auto-starts', 'Meditation' not in running)
@@ -1197,12 +1203,47 @@ def main() -> int:
                                 'activated')
         check('activation push re-arms the press requirement',
               kb.focus.changed_at >= time.monotonic() - 1)
+        # v4 heartbeat: refreshes the tracked state + proves liveness
+        # but must NOT re-arm the press rule (the user never left the
+        # window), and stamps the watchdog's liveness bookkeeping
+        kb.focus.changed_at = time.monotonic() - 5
+        _KWinBackend._on_active(kb, 'code', 'other.py — code', False,
+                                'heartbeat')
+        check("heartbeat refreshes title but doesn't re-arm press",
+              kb.active_caption == 'other.py — code'
+              and kb.focus.changed_at < time.monotonic() - 4
+              and kb._heartbeat_seen
+              and kb.last_push_at > 0)
+
+        # watchdog stale-push branch: once a heartbeat has been seen,
+        # a push silence longer than two intervals must reinstall the
+        # script even though KWin still lists it as loaded
+        import auto_detect as _ad
+        from PyQt5.QtDBus import QDBusMessage as _QDBusMessage
+        reinstalled = []
+        wd = types.SimpleNamespace(
+            _heartbeat_seen=True,
+            last_push_at=time.monotonic()
+            - 3 * _ad.WATCH_HEARTBEAT_MS / 1000,
+            _install_watch_script=lambda: reinstalled.append(True),
+            _bus=types.SimpleNamespace(
+                call=lambda msg, timeout: types.SimpleNamespace(
+                    type=lambda: _QDBusMessage.ReplyMessage,
+                    arguments=lambda: [True])))
+        _KWinBackend._watchdog_tick(wd)
+        check('watchdog reinstalls a silent-but-loaded script',
+              bool(reinstalled))
+        # …and a script that pushed moments ago must be left alone
+        wd.last_push_at = time.monotonic()
+        _KWinBackend._watchdog_tick(wd)
+        check('watchdog leaves a freshly-pushing script alone',
+              len(reinstalled) == 1)
 
     # idle-countdown survival: after an idle auto-stop, mere MOUSE
     # MOVEMENT (no press) must not restart the habit — the visible
     # countdown has to survive long enough for the user to click it
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic()   # fresh press, after any stop
+    ctrl._input.last_key = time.monotonic()   # fresh press, after any stop
     ctrl._input.last_activity = time.monotonic()
     ctrl._tick()
     check('press inside starts (idle-countdown setup)',
@@ -1214,7 +1255,7 @@ def main() -> int:
     ctrl._tick()
     check('mouse movement alone does NOT restart (countdown survives)',
           'Meditation' not in running)
-    ctrl._input.last_press = time.monotonic()           # a real press
+    ctrl._input.last_key = time.monotonic()           # a real press
     ctrl._tick()
     check('a real press after the idle stop resumes the session',
           'Meditation' in running)
@@ -1236,21 +1277,21 @@ def main() -> int:
     ctrl._backend.active_caption = 'main.py — code'
     ctrl._backend.focus.update('code', False, 'main.py — code')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic()   # fresh press, after any stop
+    ctrl._input.last_key = time.monotonic()   # fresh press, after any stop
     ctrl._input.last_activity = time.monotonic()
     ctrl._tick()
     check('press inside starts (manual-stop setup)',
           'Meditation' in running)
     ctrl.note_manual_toggle('Meditation', False)
     running.discard('Meditation')               # the widget stopped it
-    ctrl._input.last_press = time.monotonic()   # typing goes on…
+    ctrl._input.last_key = time.monotonic()   # typing goes on…
     ctrl._tick()
     check('manual stop holds while typing in the same window',
           'Meditation' not in running)
     # …but switching to another window of the SAME class re-arms auto
     ctrl._backend.active_caption = 'other.py — code'
     ctrl._backend.focus.update('code', False, 'other.py — code')
-    ctrl._input.last_press = time.monotonic()   # press inside the new window
+    ctrl._input.last_key = time.monotonic()   # press inside the new window
     ctrl._tick()
     check('same-class window switch after the stop re-arms auto',
           'Meditation' in running)
@@ -1262,7 +1303,7 @@ def main() -> int:
     stop_at, focus_at = ctrl._suppress['Meditation']
     ctrl._suppress['Meditation'] = (stop_at - MANUAL_STOP_SUPPRESS_S - 1,
                                     focus_at)
-    ctrl._input.last_press = time.monotonic()
+    ctrl._input.last_key = time.monotonic()
     ctrl._tick()
     check('suppress ages out after the grace period',
           'Meditation' in running)
@@ -1296,7 +1337,7 @@ def main() -> int:
     ctrl._backend.active_caption = 'main.py — VSCode'
     ctrl._backend.focus.update('code', False, 'main.py — VSCode')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic()
+    ctrl._input.last_key = time.monotonic()
     ctrl._tick()
     check('same class without the exception still triggers',
           'Meditation' in running)
@@ -1308,7 +1349,7 @@ def main() -> int:
     ctrl._backend.active_caption = 'main.py — VSCode'
     ctrl._backend.focus.update('code', False, 'main.py — VSCode')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic() - 1
+    ctrl._input.last_key = time.monotonic() - 1
     ctrl._tick()
     check('only-when: other titles of the same class do not trigger',
           'Meditation' not in running)
@@ -1316,7 +1357,7 @@ def main() -> int:
     ctrl._backend.focus.update('code', False,
                                'chapter3.md — novel — VSCode')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
-    ctrl._input.last_press = time.monotonic()
+    ctrl._input.last_key = time.monotonic()
     ctrl._tick()
     check('only-when: the named project alone triggers',
           'Meditation' in running)
@@ -1367,12 +1408,13 @@ def main() -> int:
     check('history dialog constructs', hist_dlg.list.count() >= 0)
     hist_dlg.deleteLater()
 
-    # evdev parsing: only key/button DOWN counts, movement never does —
-    # and the timestamps must be the KERNEL's (CLOCK_MONOTONIC), never
-    # the moment our thread parsed the chunk: read-time stamping was
-    # the false-auto-start bug (the raising press raced the activation
-    # DBus signal and could compare as newer, so merely toggling to a
-    # mapped window started its timer)
+    # evdev parsing: only KEYBOARD key DOWN counts — movement and
+    # mouse/touch BUTTON clicks never do (typing is the sole
+    # auto-start trigger) — and the timestamps must be the KERNEL's
+    # (CLOCK_MONOTONIC), never the moment our thread parsed the chunk:
+    # read-time stamping was the false-auto-start bug (the raising
+    # press raced the activation DBus signal and could compare as
+    # newer, so merely toggling to a mapped window started its timer)
     def _rec(ts, ev_type, code, value):
         sec = int(ts)
         return _struct.pack('<QQHHi', sec, int((ts - sec) * 1e6),
@@ -1388,6 +1430,10 @@ def main() -> int:
           and last_ts is not None and abs(last_ts - (now - 0.4)) < 0.01)
     check('evdev: pure mouse movement is not a press',
           _buffer_times(rel_rec * 3)[1] is None)
+    check('evdev: mouse BUTTON click is not a trigger (typing only)',
+          _buffer_times(_rec(now, 0x01, 0x110, 1)   # BTN_LEFT down
+                        + _rec(now, 0x01, 0x14a, 1)  # BTN_TOUCH down
+                        )[1] is None)
     check('evdev: release / autorepeat are not presses',
           _buffer_times(_rec(now, 0x01, 30, 0)
                         + _rec(now, 0x01, 30, 2))[1] is None)
@@ -1446,7 +1492,7 @@ def main() -> int:
 
     # clock-domain guard: a device stamping events in WALL-CLOCK time
     # (evdev's default when EVIOCSCLOCKID is unavailable) must not
-    # poison last_press with another clock's numbers — the read-time
+    # poison last_key with another clock's numbers — the read-time
     # fallback keeps the timestamp in the monotonic domain
     now = time.monotonic()
     wall = time.time()
@@ -1455,7 +1501,7 @@ def main() -> int:
                                0x01, 30, 1))     # KEY_A down, wall clock
     time.sleep(0.4)
     check('wall-clock device falls back to read-time stamping',
-          now - 5 < mon.last_press < now + 5)
+          now - 5 < mon.last_key < now + 5)
     mon.stop()
     mon._thread.join(2.0)
     check('monitor thread exits on stop', not mon._thread.is_alive())

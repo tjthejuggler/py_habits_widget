@@ -906,3 +906,76 @@ back under the rim either (`max(spread + RUN_GAP, run_radius)`), and
 counts). Verified numerically at 0–90° in 15° steps and encoded in
 the smoke test (`with 2+ timers every running square clears the grown
 rim`); decision recorded as an ADR in the code graph.
+
+## PC Bubble Widget — Auto-Detect Triggers on Typing Only (2026-08-26)
+
+Auto-detect was still too sensitive after the kernel-timestamp fix:
+clicking on or maximizing windows started timers, and even submitting
+the edit-time dialog (with a mapped window like VSCode open behind
+it) instantly re-started the just-edited habit. Root cause: the
+"press inside the window" rule accepted ANY `EV_KEY` down event — and
+mice/touchpads emit `EV_KEY` for button clicks too. The kernel-stamp
+ordering can only disqualify the *raising* press; a click that lands
+legitimately AFTER activation (the second click of a double-click
+maximize, a submit click that closes a dialog and re-focuses the
+mapped window behind it) is indistinguishable from "working in the
+window" by any timestamp rule. Decision: **typing is now the only
+auto-start trigger.** `_buffer_times` only counts presses whose evdev
+code is `< 0x100` — the `KEY_*` keyboard range; `BTN_*` codes (mouse
+buttons `0x110+`, touch `0x14a+`, stylus, gamepad) never qualify —
+and `InputActivityMonitor.last_press` was renamed to `last_key` to
+make the semantics explicit. Clicks and mouse movement were demoted
+to plain *activity*: they still refresh the idle clock (a running
+auto timer is no longer stopped while the mouse works — previously
+mouse movement already did this via `last_activity`), but they can
+never START or RESUME one; resuming after an idle auto-stop likewise
+demands a fresh keystroke. Degraded mode (no `input` group → no
+evdev) is unchanged: focus alone drives the timer. Smoke-test `[8]`
+gained `evdev: mouse BUTTON click is not a trigger (typing only)`
+(BTN_LEFT + BTN_TOUCH) and the click-start check became
+`typing inside the window auto-starts`; decision recorded as an ADR
+in the code graph.
+
+### Follow-up (same day): triggers went blind after hours — heartbeat watchdog + diagnostics
+
+Report: auto-detect worked right after launch but stopped triggering
+once the widget had been sitting unused for a while. Live inspection
+of a running instance (evdev fds, `auto-detect-input` thread, DBus
+service, `isScriptLoaded`) showed everything healthy *after* a
+restart, so the failure is a slow silent death with two structural
+suspects, both now addressed:
+
+- **The KWin watchdog couldn't see a stopped-but-loaded script.**
+  `isScriptLoaded` returns true for a script KWin has *stopped*
+  (script-engine crash, scripting-console stop, Plasma cleanup), and
+  from then on no active-window push ever arrives — auto-detect goes
+  blind on the window side while every check looks green. The v5
+  watcher script now pings a `heartbeat` push every 30 s; `_on_active`
+  treats `heartbeat` like `caption` (refreshes state, never re-arms
+  the press rule) and stamps `last_push_at`; once a heartbeat has
+  been seen, the watchdog reinstalls the script on a push silence
+  > 2 intervals. Getting the timer to work took a live probe of the
+  script engine: `QTimer` exists but is exposed PROPERTY-style —
+  `setInterval()` is undefined, and the v4 script that called it
+  threw and was DISCARDED by KWin (hooks gone, `isScriptLoaded`
+  false, only the load-time push ever arriving). v5 assigns
+  `hb.interval = 30000` directly and wraps the timer setup in
+  try/catch so a timer-less engine degrades to event pushes;
+  verified live: script stays loaded and heartbeats arrive every
+  30 s.
+- **The evdev thread could die (or leak fds) without a trace.**
+  `_scan_devices` leaked its probe fd when the first ioctl failed
+  (rescans run every 30 s for the process's whole life), and an
+  unexpected exception in `_loop` would kill the thread silently.
+  The probe now closes on failure, and the whole loop is wrapped so
+  a crash is logged before re-raising.
+
+New best-effort diagnostics in `~/.config/pc_bubble_widget/
+auto_detect.log` (capped at 256 KB): watcher installs, watchdog
+reinstalls (with the reason), input-device churn (`+eventN
+-eventM`), input-thread exit/crash, controller start, and a
+5-minute `tick-alive` snapshot (active class, idle, key age, device
+count) — any future "stopped working" report is now readable from
+the log alone. Smoke test `[8]` gained heartbeat-semantics and
+watchdog stale/fresh checks (199 checks, all passing); decision
+recorded as an ADR in the code graph.
