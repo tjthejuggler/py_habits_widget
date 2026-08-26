@@ -38,7 +38,7 @@ from PyQt5.QtCore import (Qt, QTimer, QPoint, QPointF, QRect, QRectF,
                           QDateTime)
 from PyQt5.QtNetwork import QLocalSocket, QLocalServer
 from PyQt5.QtGui import (QIcon, QPixmap, QPainter, QColor, QFont, QPen,
-                         QFontMetrics, QCursor)
+                         QFontMetrics, QCursor, QRegion)
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QSystemTrayIcon, QMenu, QAction, QToolTip,
     QDialog, QDateTimeEdit, QDialogButtonBox, QGridLayout, QLabel,
@@ -744,6 +744,7 @@ class BubbleWidget(QWidget):
         self.auto_state_provider = None   # habit -> None/True/False (A chip)
         self.auto_toggle_all = None       # core A chip -> PcBubbleApp.toggle_auto_all
         self._drag_offset = None          # type: QPoint | None
+        self._input_mask = QRegion()      # last applied input mask (see below)
         self._pending_core_action = None  # circle/chip click awaiting release
         self._core_press = None           # global press pos while it pends
         self._config_sig = None          # (name, icon, minutes_primary) tuple
@@ -864,6 +865,7 @@ class BubbleWidget(QWidget):
         self.refresh_auto_states()   # A chips follow the app's controller
         self._place_core()
         self._kick_anim()  # glide out if the mouse is already near
+        self._update_input_mask()   # new squares/window side → reshape at once
         self.update()
 
     def _apply_config(self, habits):
@@ -925,6 +927,7 @@ class BubbleWidget(QWidget):
             sq._radius = self._target_radius(sq)
             self._place_square(sq)
         self._raise_running()
+        self._update_input_mask()
 
     def _raise_running(self):
         """
@@ -957,6 +960,7 @@ class BubbleWidget(QWidget):
             self._raise_running()
         else:
             self.anim_timer.stop()
+        self._update_input_mask()   # the mask follows the gliding squares
 
     def _hover_entered(self, w):
         """Pointer entered the container or a square → spread immediately."""
@@ -1443,6 +1447,7 @@ class BubbleWidget(QWidget):
                 sq.update()
         self._update_countdown_displays()
         self.core.update()   # the running-border colour lives on the core now
+        self._update_input_mask()   # rim chips appear/vanish without a move
         self._save_state_throttled()
 
     def _place_core(self):
@@ -1452,6 +1457,34 @@ class BubbleWidget(QWidget):
         """
         c = self._center()
         self.core.move(c.x() - CORE_D // 2, c.y() - CORE_D // 2)
+
+    def _update_input_mask(self):
+        """
+        Shapes the window's input region to the VISIBLE UI only — the
+        center circle, its rim chips and every habit square — so clicks
+        on the big transparent margins (the window is sized for the
+        fully spread ring it can never resize into) fall through to
+        whatever is behind the widget instead of grabbing a bubble
+        drag/menu. X11: XShape input region; Wayland: wl_surface input
+        region. Cheap by design: a dozen rect/ellipse unions, and
+        setMask() only fires when the region actually changed (squares
+        glide at ~60 Hz while the ring spreads, so it tracks them).
+        """
+        c = self._center()
+        d = core_bubble_d(len(self.timers)) + 4   # 2 px border pen + AA edge
+        r = d // 2
+        region = QRegion(c.x() - r, c.y() - r, d, d, QRegion.Ellipse)
+        core_pos = self.core.pos()
+        badges = self.core.badge_rects()
+        for key in ('x', 'back', 'auto', 'count'):
+            rect = badges.get(key)
+            if rect is not None:
+                region = region.united(QRegion(rect.translated(core_pos)))
+        for sq in self.squares:
+            region = region.united(QRegion(sq.geometry()))
+        if region != self._input_mask:
+            self._input_mask = region
+            self.setMask(region)
 
     # ── dragging ────────────────────────────────────────────────────────
 
