@@ -51,7 +51,6 @@ from pc_widget_sync import (
 from pc_widget_stats import HabitStats, habit_style
 from auto_detect import AutoDetectController, open_window_picker
 from pc_settings_dialog import PcSettingsDialog
-from pc_history_dialog import PcHistoryDialog
 from pc_auto_detect_dialog import PcAutoDetectDialog
 import pc_widget_history as widget_history
 
@@ -1138,7 +1137,12 @@ class BubbleWidget(QWidget):
                 sq.running = False
                 sq._apply_size()          # back to the idle size
                 self._place_square(sq)
-        self._kick_anim()
+        # Snap, don't glide: the core circle's diameter is painted live
+        # from the timer count (it shrinks instantly), so an eased ring
+        # would leave the squares stranded at the old big rim for a few
+        # hundred ms — very visible on auto-stop countdowns, which fire
+        # while the mouse is away (no spread ring to hide the jump).
+        self._apply_layout_now()
         finish = end or datetime.now()
         elapsed = (finish - begun).total_seconds()
         minutes = int(elapsed // 60)
@@ -1189,7 +1193,7 @@ class BubbleWidget(QWidget):
                 sq.running = False
                 sq._apply_size()          # back to the idle size
                 self._place_square(sq)
-        self._kick_anim()
+        self._apply_layout_now()   # same snap-as-the-circle rule as stop_timer
         for sq in self.squares:
             if sq.habit_name == habit_name:
                 sq.update()
@@ -2157,6 +2161,9 @@ class PcBubbleApp:
         self.bubble.auto_state_provider = self.auto_state_for
         self.bubble.auto_toggle_all = self.toggle_auto_all
         self.auto.start()
+        # restored timers (widget restarted mid-session) re-enter the
+        # controller's ownership, or idle/blur would never stop them
+        self.auto.adopt_restored(list(self.bubble.timers))
         self.bubble.refresh_auto_states()
 
     def _auto_started(self, habit: str):
@@ -2246,9 +2253,8 @@ class PcBubbleApp:
         act = menu.addAction('Hide bubble', self.toggle_bubble)
         act.setIcon(menu_icon('last_arrow_down.png', 'arrow-down'))
         menu.addSeparator()
-        act = menu.addAction("Today's history…", self.open_history)
-        act.setIcon(menu_icon('clock3.png', 'document-open-recent',
-                              'view-calendar'))
+        # "Today's history" now lives in the Tail bridge dashboard
+        # (localhost:8001) — it edits the bridge's own event history.
         act = menu.addAction('Tail bridge dashboard…', open_tail_dashboard)
         act.setIcon(menu_icon('globe.png', 'applications-internet',
                               'internet-web-browser'))
@@ -2385,14 +2391,6 @@ class PcBubbleApp:
         """
         PcAutoDetectDialog(self.auto, habit_name, self.bubble).exec_()
         self.bubble.refresh_auto_states()
-
-    def open_history(self):
-        """
-        Bubble menu "Today's history…": everything queued to the phone
-        today, newest first, each entry editable (linked start/end/
-        duration) or deletable with a correction event for the phone.
-        """
-        PcHistoryDialog(self.bubble).exec_()
 
     def open_settings(self):
         """Bubble menu "Settings…": habit picker + auto-detect timings."""

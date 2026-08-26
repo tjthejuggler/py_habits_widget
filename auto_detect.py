@@ -963,6 +963,24 @@ class AutoDetectController(QObject):
             self._suppress.pop(habit, None)
         self._save_config()
 
+    def adopt_restored(self, running_habits):
+        """
+        After a widget restart, _load_state() restores running timers the
+        controller has never heard of: they sit in neither _auto_started
+        (so idle/blur never stops them) nor the resume branch (which
+        demands the timer NOT be running). Re-own every restored timer
+        whose habit is mapped and not A-chip-paused: the next tick then
+        stops it exactly as if auto had started it — no focus demanded,
+        because the window being unfocused NOW is itself the stop
+        condition. Habits paused via the A chip stay manual.
+        """
+        for habit in running_habits:
+            if (habit in self._mappings
+                    and habit not in self._auto_disabled
+                    and self._is_running(habit)):
+                self._auto_started.add(habit)
+                self._auto_stopped_at.pop(habit, None)
+
     def mapping_class_for(self, habit):
         """Just the mapped window class ('' when unmapped) — picker helper."""
         rule = self._mappings.get(habit)
