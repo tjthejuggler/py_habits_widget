@@ -14,14 +14,14 @@ Android reference:
   - Icon: 20.dp with ColorFilter.tint(Color.White)
   - Font: 9.sp for numbers
 """
-from PyQt5.QtWidgets import QWidget
+from PyQt5.QtWidgets import QWidget, QToolTip
 from PyQt5.QtGui import (QPainter, QFont, QColor, QPixmap, QIcon, QPen,
-                          QPainterPath, QImage)
-from PyQt5.QtCore import Qt, QSize, QRect, QRectF, pyqtSignal
+                          QPainterPath, QImage, QCursor)
+from PyQt5.QtCore import Qt, QSize, QRect, QRectF, pyqtSignal, QEvent
 from typing import Optional, Dict
 
 from habit_models import Habit
-from habit_colors import get_habit_color, get_habit_icon_path
+from habit_colors import get_habit_color, get_habit_icon_path, get_habit_icon_name
 
 # Default cell size — used as fallback and for initial layout calculations.
 # On a typical phone (~360dp wide), each cell is ~43dp.
@@ -71,11 +71,50 @@ class HabitButton(QWidget):
         self._last_icon_size: int = 0
         self.setFixedSize(cell_size, cell_size)
         self.setCursor(Qt.PointingHandCursor)
+        self._refresh_tooltip()
 
     def update_habit(self, habit: Habit):
         """Update the habit data and repaint."""
         self.habit = habit
+        self._refresh_tooltip()
         self.update()
+
+    def _refresh_tooltip(self):
+        """Rebuild the hover tooltip from the habit's current stats."""
+        h = self.habit
+        if not h.name:
+            self.setToolTip('')
+            return
+
+        streak = h.current_streak
+        streak_txt = ('{} day antistreak'.format(-streak) if streak < 0
+                      else '{} day streak'.format(streak))
+
+        def avg(v):
+            return '{:.2f}'.format(v)
+
+        def high(rh):
+            if rh.value <= 0:
+                return '—'
+            return '{:.2f} ({})'.format(rh.value, rh.date or '?')
+
+        lines = [
+            '<b>{}</b>'.format(h.name),
+            'Today: {} (raw {})'.format(h.today_count, h.raw_today_count),
+            'Streak: {}'.format(streak_txt),
+            'Longest streak: {}'.format(h.longest_streak),
+            'Best day: {}{}'.format(
+                h.all_time_high_day,
+                ' ({})'.format(h.all_time_high_day_date) if h.all_time_high_day_date else ''),
+            'Avg 7d: {} · 30d: {} · 365d: {}'.format(
+                avg(h.avg_last_7_days), avg(h.avg_last_30_days), avg(h.avg_last_365_days)),
+            'Peak week: {}'.format(high(h.all_time_high_week)),
+            'Peak month: {}'.format(high(h.all_time_high_month)),
+            'Peak year: {}'.format(high(h.all_time_high_year)),
+        ]
+        if h.divider > 1:
+            lines.insert(2, 'Divider: {}'.format(h.divider))
+        self.setToolTip('\n'.join(lines))
 
     def set_modes(self, info_mode: bool = False, edit_mode: bool = False,
                   graph_mode: bool = False,
@@ -105,6 +144,21 @@ class HabitButton(QWidget):
         if event.button() == Qt.LeftButton:
             self.long_clicked.emit()
         super().mouseDoubleClickEvent(event)
+
+    def event(self, e):
+        """
+        Handle tooltips explicitly. The default QWidget tooltip handling can
+        stop working after the window is minimized and restored (Qt loses
+        track of the widget under the mouse across window-state changes);
+        showing the tooltip ourselves bypasses that entirely.
+        """
+        if e.type() == QEvent.ToolTip and self.toolTip():
+            # Real tooltip events are QHelpEvent with globalPos(); fall back
+            # to the current cursor position for any synthetic events.
+            pos = e.globalPos() if hasattr(e, 'globalPos') else QCursor.pos()
+            QToolTip.showText(pos, self.toolTip(), self)
+            return True
+        return super().event(e)
 
     def _load_icon_pixmap(self, icon_size: int) -> Optional[QPixmap]:
         """Load, white-tint, and cache the icon pixmap at the given size."""
@@ -217,12 +271,20 @@ class HabitButton(QWidget):
             painter.drawText(QRect(text_margin, 0, w - text_margin * 2, text_h),
                              Qt.AlignRight | Qt.AlignTop, "+")
 
-        # Center: white-tinted icon
-        pixmap = self._load_icon_pixmap(icon_size)
-        if pixmap is not None:
-            x = (w - pixmap.width()) // 2
-            y = (h - pixmap.height()) // 2
-            painter.drawPixmap(x, y, pixmap)
+        # Center: white-tinted icon, or an emoji/text icon from the phone
+        icon_name = get_habit_icon_name(habit.name, self.custom_icon_overrides)
+        if icon_name and icon_name.startswith('text:'):
+            emoji_font = QFont()
+            emoji_font.setPixelSize(icon_size)
+            painter.setFont(emoji_font)
+            painter.drawText(QRect(0, 0, w, h), Qt.AlignCenter,
+                             icon_name[len('text:'):])
+        else:
+            pixmap = self._load_icon_pixmap(icon_size)
+            if pixmap is not None:
+                x = (w - pixmap.width()) // 2
+                y = (h - pixmap.height()) // 2
+                painter.drawPixmap(x, y, pixmap)
 
         # Bottom-left: streak/antistreak
         streak_text = f"+{habit.current_streak}" if habit.current_streak >= 0 else str(habit.current_streak)

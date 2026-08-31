@@ -2,6 +2,17 @@
 
 A PyQt5 desktop widget for the **Tail Habit Tracker**, mirroring the Android app's `HabitGridScreen` layout.
 
+> **2026-08-31 — AI icon sync from the phone.** The grid widget now pulls the
+> phone's AI-generated habit icons automatically via adb (`ai_icon_sync.py`).
+> On startup (and every 30 minutes) it copies `files/ai_icons/*.png` out of the
+> app's internal storage (`adb exec-out run-as com.example.tail cat ...`) into
+> `icons/ai_icons/`, extracts the habit→icon assignments from the phone's
+> DataStore (`ai_<id>|||<Habit Name>` entries) and merges them into
+> `~/.config/py_habits_widget/settings.json` → `habit_icons`. Requires the
+> phone connected via adb and a debuggable build. Override the device with
+> `PY_WIDGET_ADB_SERIAL`, disable with `PY_WIDGET_AI_ICON_SYNC=0`. The bubble
+> widget (`pc_bubble_widget.py`) is untouched.
+
 ## Layout
 
 ```

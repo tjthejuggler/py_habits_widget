@@ -21,6 +21,7 @@ The grid cells resize dynamically as the window is resized.
 import sys
 import os
 import json
+import threading
 from datetime import date
 
 from PyQt5.QtWidgets import (
@@ -29,12 +30,13 @@ from PyQt5.QtWidgets import (
     QFileDialog, QMessageBox
 )
 from PyQt5.QtGui import QFont, QColor, QPalette, QIcon
-from PyQt5.QtCore import Qt, QTimer, QSize
+from PyQt5.QtCore import Qt, QTimer, QSize, pyqtSignal
 
 from habit_models import Habit, HabitScreen
 from habit_view_model import HabitViewModel, TOTAL_GRID_CELLS
 from habit_button import HabitButton, PlaceholderCell, CELL_SIZE
 from habit_colors import get_habit_icon_name
+import ai_icon_sync
 from info_panel import HabitInfoPanel
 from edit_control_bar import EditModeControlBar
 from graphs_panel import GraphsPanel
@@ -137,6 +139,10 @@ class HabitGridWidget(QWidget):
     The grid cells resize dynamically with the window.
     """
 
+    # Emitted (from any thread) when an AI-icon sync finishes; the payload is
+    # the ai_icon_sync summary dict.
+    ai_sync_finished = pyqtSignal(dict)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Tail — Habit Tracker")
@@ -171,6 +177,32 @@ class HabitGridWidget(QWidget):
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.timeout.connect(self._on_resize_settled)
+
+        # ── AI icon sync from the phone (background, never blocks UI) ────
+        self.ai_sync_finished.connect(self._on_ai_sync_finished)
+        self._ai_sync_timer = QTimer(self)
+        self._ai_sync_timer.timeout.connect(self._start_ai_icon_sync)
+        self._ai_sync_timer.start(30 * 60_000)  # re-sync every 30 minutes
+        self._start_ai_icon_sync()
+
+    # ── AI icon sync ─────────────────────────────────────────────────────────────
+
+    def _start_ai_icon_sync(self):
+        """Kicks off the adb AI-icon sync on a daemon thread."""
+        def worker():
+            try:
+                summary = ai_icon_sync.sync_all()
+            except Exception:
+                summary = {'reachable': False, 'overrides': {}}
+            self.ai_sync_finished.emit(summary)  # queued to the main thread
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ai_sync_finished(self, summary: dict):
+        """Applies freshly synced AI icon overrides and repaints the grid."""
+        overrides = summary.get('overrides') or {}
+        if overrides and overrides != self.vm.settings.habit_icons:
+            self.vm.settings.habit_icons = dict(overrides)
+            self._refresh_grid()
 
     # ── Geometry save/restore ──────────────────────────────────────────────────
 

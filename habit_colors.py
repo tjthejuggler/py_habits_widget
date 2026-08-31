@@ -188,6 +188,9 @@ ALL_ICON_NAMES: List[str] = sorted(set(HABIT_ICON.values()) | {
 # Base directory for icon PNG files
 ICONS_BASE_DIR = os.path.expanduser('~/Projects/py_habits_widget/icons/')
 
+# Mirror of the phone's AI-generated icons (pulled by ai_icon_sync.py)
+AI_ICONS_DIR = os.path.join(ICONS_BASE_DIR, 'ai_icons')
+
 # Use the exact same drawable icons as the Android app.
 # These are shape-only icons (transparent background) that look correct when white-tinted.
 # The pinkorbhd/blueorbhd folders have icons inside orb circles — those become solid white circles.
@@ -218,6 +221,10 @@ def get_habit_icon_path(habit_name: str, custom_overrides: Optional[Dict[str, st
     path = os.path.join(ICON_DIR, icon_name + '.png')
     if os.path.exists(path):
         return path
+    # AI-generated icons pulled from the phone (ai_<timestamp>.png)
+    ai_path = os.path.join(AI_ICONS_DIR, icon_name + '.png')
+    if os.path.exists(ai_path):
+        return ai_path
     # Try other icon directories as fallback
     for subdir in os.listdir(ICONS_BASE_DIR):
         alt_path = os.path.join(ICONS_BASE_DIR, subdir, icon_name + '.png')
