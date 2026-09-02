@@ -817,6 +817,9 @@ class BubbleWidget(QWidget):
         self.setMouseTracking(True)     # no-button moves feed the self-heal
         self._last_cursor = QCursor.pos()
         self._cursor_still_since = time.monotonic()
+        self._cursor_frozen = False     # poll stale >1 s (Wayland pointer
+                                        # over native windows) — see
+                                        # _check_proximity
 
         # custom per-widget tooltips: QToolTip popups (platform-placed,
         # Wayland-safe) driven by our own enter/leave tracking so each
@@ -832,6 +835,15 @@ class BubbleWidget(QWidget):
         self.hover_timer.setInterval(40)
         self.hover_timer.timeout.connect(self._check_proximity)
         self.hover_timer.start()
+
+        # flee-glide: approached from the outer side (below a bottom-half
+        # bubble / above a top-half one) → glide to the opposite half
+        # instead of expanding. Eased window moves, never a teleport.
+        self._glide_target_y = None   # None = not gliding
+        self.glide_timer = QTimer(self)
+        self.glide_timer.setInterval(16)
+        self.glide_timer.timeout.connect(self._glide_step)
+        self._engaged = False         # expanded once → no flee until mouse leaves
 
         self._load_state()
         self._apply_config(load_config())
@@ -995,6 +1007,10 @@ class BubbleWidget(QWidget):
         self._hover_set.add(w)
         if self._leave_timer.isActive():
             self._leave_timer.stop()
+        # Wayland-safe outer-side check: cursor pos is valid while over us
+        if self._maybe_flee(QCursor.pos()):
+            return          # fleeing: no spread while it glides away
+        self._cancel_glide()
         self._set_near(True)
 
     def _hover_left(self, w):
@@ -1014,6 +1030,11 @@ class BubbleWidget(QWidget):
         # X11: the cursor poll below owns the exit decision (hysteresis)
 
     def _set_near(self, near: bool):
+        self._engaged = self._engaged or near
+        if not near:
+            self._engaged = False   # mouse fully left → flee re-armed
+        if near and self._glide_target_y is not None:
+            return          # fleeing: no expand while it glides away
         if near != self._near:
             self._near = near
             self._kick_anim()
@@ -1021,9 +1042,17 @@ class BubbleWidget(QWidget):
     def _check_proximity(self):
         """
         Keeps the ring spread while the pointer is anywhere over the widget
-        (or a context menu is open). On X11 the global cursor is queryable,
-        so the ring also spreads a square-width BEFORE the pointer enters
-        the window; on Wayland Enter/Leave events are the only trigger.
+        (or a context menu is open). The global cursor is polled to spread
+        BEFORE the pointer enters the window and to notice the mouse had
+        come near and then left.
+
+        Wayland caveat: on this XWayland session QCursor.pos() only updates
+        while the pointer is over an XWayland surface; over native Wayland
+        windows it returns a FROZEN coordinate. A frozen reading therefore
+        can never mean "the mouse is near" — it is treated as "mouse is
+        gone": the ring contracts (unless a real hover/Enter is still held
+        via _hover_set) and fleeing is suppressed until the reading moves
+        again.
         """
         if not self.isVisible():
             self._hover_set.clear()
@@ -1034,23 +1063,114 @@ class BubbleWidget(QWidget):
         if pos != self._last_cursor:
             self._last_cursor = pos
             self._cursor_still_since = time.monotonic()
-        elif (self._hover_set and not self._pin_spread
+            self._cursor_frozen = False
+        elif not self._cursor_frozen:
+            self._cursor_frozen = \
+                time.monotonic() - self._cursor_still_since > 1.0
+        if (self._hover_set and not self._pin_spread
                 and time.monotonic() - self._cursor_still_since > 3.0
                 and not self.rect().contains(self.mapFromGlobal(pos))):
             self._hover_set.clear()      # stale hover (lost Leave) — drop it
             self._hide_tooltip()
             self._set_near(False)
+        if self._can_poll_cursor and not self._pin_spread and self._hover_set:
+            # Truth check: a missed Leave (window glided away under the
+            # cursor, input mask reshaped, …) would pin the ring open
+            # forever — drop the hover when the reading is frozen AND the
+            # frozen point lies outside our window (pointer must have moved
+            # on to a native Wayland surface), or when it is clearly far.
+            # A frozen point INSIDE the rect is just a mouse resting
+            # motionless on the widget — keep that hover.
+            inside = self.rect().contains(self.mapFromGlobal(pos))
+            c0 = self.mapToGlobal(self._center())
+            d0 = math.hypot(pos.x() - c0.x(), pos.y() - c0.y())
+            if ((self._cursor_frozen and not inside)
+                    or d0 > TUCK_R + SQUARE_D + 20):
+                self._hover_set.clear()  # stale hover — recollapse
+                self._hide_tooltip()
+                self._set_near(False)
         if self._pin_spread or self._hover_set:
             self._set_near(True)
             return
-        if not self._can_poll_cursor:
-            return
         c = self.mapToGlobal(self._center())
-        pos = QCursor.pos()
         d = math.hypot(pos.x() - c.x(), pos.y() - c.y())
-        enter_r = self._spread_r + SQUARE_D_RUN
-        exit_r = enter_r + 14  # hysteresis: no flicker at the boundary
+        if self._cursor_frozen:
+            # Frozen poll = pointer over a native Wayland window = NOT near
+            # us. Contract (unless held open by a genuine hover above) and
+            # never flee on a stale coordinate.
+            self._set_near(False)
+            return
+        if self._maybe_flee(pos):
+            return          # outer-side approach: glide away, no expand
+        # Hysteresis with BOTH radii sized to the tucked bubble: expand
+        # when the cursor comes within ~the cluster's edge, contract as
+        # soon as it drifts a little past that. (Previously the zone was
+        # spread_r-sized — enormous on HiDPI — so a mouse parked well
+        # clear of the tiny bubble still held it open.)
+        enter_r = TUCK_R + SQUARE_D + 6    # ≈ the tucked cluster's edge
+        exit_r = enter_r + 14              # > enter: no flicker at the rim
         self._set_near(d <= (exit_r if self._near else enter_r))
+
+    # ── flee-glide: ushered away by the approaching mouse ───────────────
+
+    def _maybe_flee(self, pos) -> bool:
+        """
+        True (and a glide started) when the cursor `pos` (global) is near
+        AND approaches from the outer side: a bubble in the lower half
+        pushed from below glides up; one in the upper half pushed from
+        above glides down. Ends about an inch from the screen edge. Any
+        other approach direction returns False → normal expand behaviour.
+        """
+        if self._engaged:
+            return False    # already expanded for this visit: no fleeing
+        screen = QApplication.primaryScreen().availableGeometry()
+        c = self.mapToGlobal(self._center())
+        d = math.hypot(pos.x() - c.x(), pos.y() - c.y())
+        if d > TUCK_R + SQUARE_D + 20:           # not near → nothing to do
+            return False
+        mid_y = screen.top() + screen.height() / 2
+        inch = int(round(QApplication.primaryScreen().logicalDotsPerInch()))
+        inch = max(72, min(inch, 192))           # sane DPI range
+        if c.y() > mid_y and pos.y() > c.y():    # lower half, from below
+            target_y = screen.top() + inch
+        elif c.y() < mid_y and pos.y() < c.y():  # upper half, from above
+            target_y = (screen.bottom() - self.window_d + 1) - inch
+        else:
+            return False
+        target_y = max(screen.top(),
+                       min(target_y, screen.bottom() - self.window_d + 1))
+        if self._glide_target_y == target_y:
+            self.glide_timer.start()             # already fleeing: keep going
+        else:
+            self._glide_target_y = target_y
+            self.glide_timer.start()
+            self._set_near(False)                # contract while fleeing
+        return True
+
+    def _glide_step(self):
+        """Eases the window toward the flee target (~60 Hz), then stops."""
+        if self._glide_target_y is None:
+            self.glide_timer.stop()
+            return
+        dy = self._glide_target_y - self.y()
+        if abs(dy) <= 1:
+            self.move(self.x(), self._glide_target_y)
+            self._glide_target_y = None
+            self.glide_timer.stop()
+            self._save_state_throttled()
+            self._check_proximity()
+            return
+        step = int(round(dy * 0.22))
+        if step == 0:
+            step = 1 if dy > 0 else -1   # ease tail: always ≥1 px, no stall
+        self.move(self.x(), self.y() + step)
+        self._save_state_throttled()
+
+    def _cancel_glide(self):
+        """A deliberate hover (inner-side approach) snaps out of a flee."""
+        if self._glide_target_y is not None:
+            self._glide_target_y = None
+            self.glide_timer.stop()
 
     # ── interaction ─────────────────────────────────────────────────────
 
