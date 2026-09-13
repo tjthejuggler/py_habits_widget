@@ -2,6 +2,18 @@
 
 A PyQt5 desktop widget for the **Tail Habit Tracker**, mirroring the Android app's `HabitGridScreen` layout.
 
+> **2026-09-13 — Tail bridge crash-loop fixed (widget was fine).** The tail
+> bubble widget went dark because nothing was listening on `127.0.0.1:8001`:
+> `tailscale serve` makes root `tailscaled` bind ports 8000/8001 on the
+> Tailscale IPs (forwarding tailnet traffic to loopback), so uvicorn's
+> `--host 0.0.0.0` failed with EADDRINUSE and both `tail-bridge` and
+> `garmin-proxy` crash-looped under the supervisor. Fix: bind loopback-only
+> (`127.0.0.1`) in `tail_services.toml`, `bridge_server.__main__` and the
+> systemd templates. Also disabled the duplicate legacy
+> `tail-bridge.service` user unit (the supervisor already runs the same
+> daemon — two managers fighting over port 8001). New
+> `start_tail_bridge.sh` starts/verifies the bridge for manual use.
+
 > **2026-08-31 — AI icon sync from the phone.** The grid widget now pulls the
 > phone's AI-generated habit icons automatically via adb (`ai_icon_sync.py`).
 > On startup (and every 30 minutes) it copies `files/ai_icons/*.png` out of the

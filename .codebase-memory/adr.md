@@ -1,39 +1,19 @@
-# ADR: Wayland core click-vs-drag — never fire armed actions at press time
-
-**Date:** 2026-08-26 (follow-up: circle menu tail bridge dashboard)
-**Status:** Accepted
+# ADR-2026-09-13: Tail services bind loopback-only behind tailscale serve; single manager for the bridge
 
 ## Context
-Dragging the bubble with the center circle grown (multiple timers
-running) stopped every timer — a Wayland-only regression.
-`_arm_core_action` called `startSystemMove()` at press and then fired
-the armed action immediately, on the theory that the compositor's move
-grab eats the release event so waiting for it was impossible. The
-press-time fire meant stop-all ran before any drag could be
-recognised; on X11 the manual-drag path already discriminated
-correctly, which is why the bug looked intermittent.
+The PC tail bubble widget (pc_bubble_widget.py + pc_widget_sync.py) talks to http://127.0.0.1:8001 (FastAPI tail_bridge). On 2026-09-13 the widget showed no data because the bridge was dead: tail-bridge.service had crash-looped 150+ times with "[Errno 98] address already in use" on 0.0.0.0:8001, and garmin-proxy crash-looped identically on 0.0.0.0:8000.
+
+Investigation showed the port squatters were bound exactly to the Tailscale IPs (100.79.198.62 and fd7a:115c:a1e0::/48) on ports 8000 and 8001 — invisible to user-level lsof because they belong to root tailscaled. `tailscale serve` was configured to expose 8000/8001 to the tailnet, proxying to 127.0.0.1. Any uvicorn binding 0.0.0.0 therefore collides with tailscaled's sockets on the Tailscale IPs.
+
+A second, independent conflict existed: two managers raced for port 8001 — the legacy tail-bridge.service user unit AND tail-supervisor.service (tail_services.toml), each launching its own uvicorn.
 
 ## Decision
-- A press on the core (or its all-timers chips) only ARMS the action
-  (`_pending_core_action` + `_core_press`); nothing fires and no
-  system move is started at press.
-- `mouseMoveEvent` converts an armed press into a widget drag once the
-  pointer crosses `DRAG_THRESHOLD`: cancel the action, then
-  `begin_widget_drag()` — which calls `startSystemMove()` FROM the
-  move event. That is legal on Wayland (the still-held button provides
-  the serial); the squares already rely on this pattern.
-- `mouseReleaseEvent` fires the action only if the press never became
-  a drag. On Wayland the release still arrives because no compositor
-  grab exists until the threshold is crossed.
+1. All local uvicorn daemons behind tailscale serve bind 127.0.0.1 (loopback) only — tailscaled forwards tailnet traffic to loopback anyway, so 0.0.0.0 buys nothing and only causes EADDRINUSE. Applied in tail_services.toml, bridge_server.__main__, and both systemd unit templates.
+2. tail-supervisor.service is the single manager of tail-bridge; the legacy tail-bridge.service unit is disabled (systemctl --user disable --now) and kept only as a documented fallback.
+3. New start_tail_bridge.sh in py_habits_widget provides manual start/status with health verification via the unauthenticated /health endpoint.
 
 ## Consequences
-- Click-vs-drag now behaves identically on Wayland and X11, and the
-  first DRAG_THRESHOLD px of a core press do not move the widget
-  (same tradeoff the squares always had).
-- Rule for any future armed press action: never fire at press time to
-  "work around" a grab; delay the grab instead and let move events
-  discriminate.
-- Smoke test `[5c]` fakes the compositor-move path
-  (`_begin_system_move = lambda: True`) and pins: press does not stop
-  timers, drag cancels, drag never stops, quick click still stops all
-  (206 checks passing).
+- The bubble widget's default PC_WIDGET_BRIDGE_URL (http://127.0.0.1:8001) works with zero configuration.
+- Phone traffic over Tailscale continues to work via tailscale serve (unchanged).
+- If tailscale serve is ever removed for a port, re-add --host 0.0.0.0 to expose it on the LAN.
+- Exactly one process may bind 8001: do not re-enable tail-bridge.service while the supervisor manages it.
