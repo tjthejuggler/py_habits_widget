@@ -1044,3 +1044,56 @@ and keeps `QDesktopServices` as the fallback when `xdg-open` is
 missing. NB: the same stale-handler quirk silently breaks link-opening
 for *any* app on this system that goes through `xdg-open` without the
 flag.
+
+## PC Bubble Widget — Multiple Auto-Detect Triggers per Habit (2026-12-21)
+
+A habit is no longer limited to ONE window association. Its mapping is
+now a **list of triggers** — each trigger is a full `MappingRule` (window
+class + its own `title_matches` / `title_exceptions`) — and the timer
+runs while you type in a window that matches **any** of them. One habit
+can follow the same work from a terminal into an editor project without
+the session being chopped: switching straight from one trigger's window
+to another's keeps the same session running, exactly like staying inside
+a single window did; only a window no trigger covers auto-stops it.
+Every other rule is unchanged and applies per habit as before (press
+inside the window, idle stop, manual-stop suppress, A chip).
+
+- **Model** (`auto_detect.py`): `_mappings` is `{habit: [MappingRule, …]}`.
+  `mapping_for()` returns the non-empty list (or `None`), `set_rules()`
+  installs a whole list, `set_rule()` keeps the quick picker's "first
+  trigger" path, and `matched_rule(habit)` names the trigger matching
+  the active window — the `▶ auto (…)` flash now shows the trigger that
+  actually fired instead of the whole mapping. One helper,
+  `_active_match(rules)`, is the single place that turns a window into
+  "this habit is being worked on" for both the tick loop and the flash.
+- **Config is upgraded in place, no migration step**: `rules_from_json()`
+  reads every form the file has ever held — a legacy bare `"class"`
+  string, a single rule dict, or the current list of rule dicts — and
+  the file is rewritten in list form on the next save.
+- **Editor** (`pc_auto_detect_dialog.py`): the trigger list is a stack
+  of self-contained groups ("Trigger 1", "Trigger 2", …), each with its
+  own window class, "Pick window…", "Remove trigger" and side-by-side
+  only-when / except-when pattern lists, inside a scroll area so many
+  triggers stay on screen. "Add trigger…" goes straight to the window
+  picker (and falls back to a blank trigger to type into when no
+  desktop backend can list windows). The summary is live for every edit
+  (pattern add/edit/remove, class edit, trigger add/remove — the old
+  editor only followed the class field), "Test" names the trigger that
+  matches the active window, an untouched blank slot is skipped on OK,
+  a trigger with patterns but no class blocks the save, and OK with no
+  triggers left clears the mapping.
+- Square menu: the trigger summary is now one disabled bullet per
+  trigger under "Auto-detect triggers (any one):", and "Edit trigger…"
+  became "Edit triggers…". `open_window_picker` ticks every class the
+  habit already reacts to (`mapped_classes()`).
+- Smoke tests: new section **[8a]** (multi-trigger start/continue/stop
+  across a konsole + editor pair, per-trigger exceptions, `matched_rule`,
+  list persistence round-trip, the legacy-string/rule-dict/list upgrade
+  path) and extended **[8b]** (multi-trigger editor: listing, live
+  summary, test, blank-slot skip, class-less block, renumbering, the
+  no-backend fallback, empty-save clears). 237 checks, all passing.
+  Also fixed a pre-existing hermeticity bug in **[8c]**: the controller
+  loads the *real* config at construction, so a real `auto_disabled`
+  list leaked into the "paused habits persist" assertion and failed on
+  any machine with a paused habit — the test now resets it alongside its
+  `_mappings` override.

@@ -1052,7 +1052,7 @@ def main() -> int:
     print('[8] auto-detect start rule')
     import struct as _struct
     from auto_detect import (AutoDetectController, _FocusTracker,
-                             _buffer_times, MappingRule)
+                             _buffer_times, MappingRule, rules_from_json)
 
     class FakeBackend:
         def __init__(self):
@@ -1078,7 +1078,12 @@ def main() -> int:
         on_info=lambda msg: None,
         habits_provider=lambda: {'Meditation'},
     )
-    ctrl._mappings = {'Meditation': MappingRule('code')}
+    # the real config was loaded at construction — replace BOTH the
+    # triggers and the paused set so this test is hermetic (a real
+    # config with paused habits leaked into the persisted auto_disabled
+    # list below)
+    ctrl._mappings = {'Meditation': [MappingRule('code')]}
+    ctrl._auto_disabled = set()
     ctrl._idle_seconds = 15      # don't let the real config skew the test
     ctrl._backend = FakeBackend()
     ctrl._input = FakeInput()
@@ -1364,8 +1369,8 @@ def main() -> int:
     # the writing VSCode project vs every other code window
     ctrl._input.available = True
     ctrl._input.last_activity = time.monotonic()
-    ctrl._mappings = {'Meditation': MappingRule('code',
-                                                title_exceptions=['novel'])}
+    ctrl._mappings = {'Meditation': [MappingRule(
+        'code', title_exceptions=['novel'])]}
     ctrl._backend.active_caption = 'chapter3.md — novel — VSCode'
     ctrl._backend.focus.update('code', False,
                                'chapter3.md — novel — VSCode')
@@ -1382,8 +1387,8 @@ def main() -> int:
     running.discard('Meditation')
 
     # only-when: the writing project is the SOLE trigger
-    ctrl._mappings = {'Meditation': MappingRule('code',
-                                                title_matches=['novel'])}
+    ctrl._mappings = {'Meditation': [MappingRule(
+        'code', title_matches=['novel'])]}
     ctrl._backend.active_caption = 'main.py — VSCode'
     ctrl._backend.focus.update('code', False, 'main.py — VSCode')
     ctrl._backend.focus.changed_at = time.monotonic() - 5
@@ -1413,33 +1418,232 @@ def main() -> int:
                                    'title_matches': ['novel'],
                                    'title_exceptions': ['scratch']})
 
+    # ── several triggers per habit: ANY match runs the timer, each
+    # trigger with its own only-when / except-when patterns — one
+    # habit following the same work across a terminal AND an editor
+    # project (config patched to a temp dir: set_rules persists)
+    print('[8a] multiple triggers per habit')
+    _multi_cfg = tempfile.mkdtemp(prefix='ad-multi-')
+    _real_cfg_file, _real_cfg_dir = _ad_mod.CONFIG_FILE, _ad_mod.CONFIG_DIR
+    _ad_mod.CONFIG_FILE = os.path.join(_multi_cfg, 'auto_detect.json')
+    _ad_mod.CONFIG_DIR = _multi_cfg
+    try:
+        # the previous block cleared `running` by hand while the
+        # controller still owned the session — leave the window so it
+        # auto-stops and ownership resets (never bypass it by editing
+        # `running` or `_auto_started` directly)
+        ctrl._backend.active_class = 'browser'
+        ctrl._backend.active_caption = 'web'
+        ctrl._backend.focus.update('browser', False, 'web')
+        ctrl._tick()
+        check('leaving the window before the multi-trigger block auto-stops',
+              'Meditation' not in running
+              and 'Meditation' not in ctrl._auto_started)
+        konsole = MappingRule('org.kde.konsole', title_exceptions=['htop'])
+        editor = MappingRule('code', title_matches=['novel'])
+        ctrl.set_rules('Meditation', [konsole, editor])
+        check('set_rules installs every trigger in order',
+              [r.to_json() for r in ctrl.mapping_for('Meditation')]
+              == [konsole.to_json(), editor.to_json()])
+        check('unmapped habits still read as None',
+              ctrl.mapping_for('no such habit') is None)
+        check('mapped_classes ticks every trigger class in the picker',
+              ctrl.mapped_classes('Meditation')
+              == {'org.kde.konsole', 'code'})
+
+        # trigger 1: the terminal (nothing excluded in its title) + a press
+        ctrl._backend.active_class = 'org.kde.konsole'
+        ctrl._backend.active_caption = 'zsh — konsole'
+        ctrl._backend.focus.update('org.kde.konsole', False, 'zsh — konsole')
+        ctrl._backend.focus.changed_at = time.monotonic() - 5
+        ctrl._input.last_key = time.monotonic()
+        ctrl._input.last_activity = time.monotonic()
+        ctrl._tick()
+        check('the first trigger (konsole) alone starts the timer',
+              'Meditation' in running)
+        check('matched_rule names the trigger that fired',
+              (ctrl.matched_rule('Meditation')
+               or MappingRule('')).window_class == 'org.kde.konsole')
+        # straight on to the editor project: still focused via trigger
+        # 2 — the SAME session simply continues, no stop in between
+        ctrl._backend.active_class = 'code'
+        ctrl._backend.active_caption = 'chapter3.md — novel — VSCode'
+        ctrl._backend.focus.update('code', False,
+                                   'chapter3.md — novel — VSCode')
+        ctrl._tick()
+        check('switching to the second trigger keeps the session running',
+              'Meditation' in running)
+        check('matched_rule follows the active window to trigger 2',
+              (ctrl.matched_rule('Meditation')
+               or MappingRule('')).window_class == 'code')
+        # a code window that is NOT the project: no trigger covers it
+        ctrl._backend.active_caption = 'main.py — VSCode'
+        ctrl._backend.focus.update('code', False, 'main.py — VSCode')
+        ctrl._tick()
+        check('a window no trigger covers auto-stops',
+              'Meditation' not in running)
+        check('matched_rule is None when nothing matches',
+              ctrl.matched_rule('Meditation') is None)
+        # back to the terminal: trigger 1 restarts it (press inside)
+        ctrl._backend.active_class = 'org.kde.konsole'
+        ctrl._backend.active_caption = 'zsh — konsole'
+        ctrl._backend.focus.update('org.kde.konsole', False, 'zsh — konsole')
+        ctrl._backend.focus.changed_at = time.monotonic() - 5
+        ctrl._input.last_key = time.monotonic()
+        ctrl._tick()
+        check('returning to the first trigger restarts the timer',
+              'Meditation' in running)
+        # trigger 1's own exception: htop in the caption stops it
+        ctrl._backend.active_caption = 'htop — konsole'
+        ctrl._backend.focus.update('org.kde.konsole', False,
+                                   'htop — konsole')
+        ctrl._tick()
+        check("a trigger's own exception stops the timer",
+              'Meditation' not in running)
+
+        # the triggers persist as a json list and reload intact
+        with open(_ad_mod.CONFIG_FILE) as f:
+            saved = json.load(f)
+        check('triggers persist as a json list',
+              saved['mappings']['Meditation']
+              == [konsole.to_json(), editor.to_json()])
+        ctrl._mappings = {}
+        ctrl._load_config()
+        check('the saved trigger list reloads intact',
+              [r.to_json() for r in ctrl.mapping_for('Meditation')]
+              == [konsole.to_json(), editor.to_json()])
+
+        # config upgrade path: every older form still loads as a list
+        with open(_ad_mod.CONFIG_FILE, 'w') as f:
+            json.dump({'mappings': {
+                'A': 'code',                           # legacy string
+                'B': {'class': 'konsole',              # single rule dict
+                      'title_exceptions': ['htop']},
+                'C': [{'class': 'x'},                 # current list form
+                      {'class': 'y', 'title_matches': ['z']}],
+                'D': [{'title_matches': ['orphan']}],  # class-less → dropped
+            }}, f)
+        ctrl._load_config()
+        check('config upgrade: legacy string, rule dict and list all load',
+              [r.to_json() for r in ctrl.mapping_for('A')]
+              == [{'class': 'code'}]
+              and [r.to_json() for r in ctrl.mapping_for('B')]
+              == [{'class': 'konsole', 'title_exceptions': ['htop']}]
+              and [r.to_json() for r in ctrl.mapping_for('C')]
+              == [{'class': 'x'}, {'class': 'y', 'title_matches': ['z']}]
+              and ctrl.mapping_for('D') is None)
+        check('rules_from_json drops class-less rules',
+              [r.window_class for r in rules_from_json(
+                  [{'class': 'a'}, 'b', {'class': ''}, 42])] == ['a', 'b'])
+        # the quick picker's path still replaces everything with one rule
+        ctrl.set_rule('Meditation', MappingRule('firefox'))
+        check('set_rule (quick picker) replaces all triggers with one',
+              [r.window_class for r in ctrl.mapping_for('Meditation')]
+              == ['firefox'])
+    finally:
+        _ad_mod.CONFIG_FILE, _ad_mod.CONFIG_DIR = _real_cfg_file, _real_cfg_dir
+
     # dialog-construction regression guard: a NameError/AttributeError
     # inside either dialog's __init__ once crashed the whole widget
     print('[8b] trigger/history dialogs construct cleanly')
     from pc_auto_detect_dialog import PcAutoDetectDialog as _RuleDlg
 
     class _StubCtrl:
+        def __init__(self, rules):
+            self.rules = rules
+            self.saved = None
+            self.cleared = False
+
         def mapping_for(self, h):
-            return MappingRule('code')
+            return list(self.rules)
 
         def active_window(self):
-            return ('code', 'x')
+            return ('org.kde.konsole', 'nvim — opencode')
 
         def request_raw_windows(self, cb):
-            cb([])
+            cb([('org.kde.konsole', 'zsh'), ('code', 'x.py — code')])
 
-        def set_rule(self, h, r):
-            pass
+        def set_rules(self, h, rules):
+            self.saved = rules
 
         def clear_mapping(self, h):
-            pass
+            self.cleared = True
 
-    rule_dlg = _RuleDlg(_StubCtrl(), 'Meditation')
-    check('rule editor constructs with existing rule',
-          rule_dlg.class_edit.text() == 'code')
-    rule_dlg._test_rule()
+    stub = _StubCtrl([MappingRule('code'),
+                      MappingRule('org.kde.konsole',
+                                  title_matches=['opencode'])])
+    rule_dlg = _RuleDlg(stub, 'Meditation')
+    check('trigger editor lists every existing trigger',
+          len(rule_dlg._groups) == 2
+          and rule_dlg._groups[0].class_edit.text() == 'code'
+          and rule_dlg._groups[1].only_list.patterns() == ['opencode'])
+    check('summary spells out every trigger',
+          '• code' in rule_dlg.summary.text()
+          and 'org.kde.konsole' in rule_dlg.summary.text())
+    rule_dlg._test_rules()
+    check('test names the one trigger that matches the active window',
+          '✓' in rule_dlg.note.text() and 'Trigger 2' in rule_dlg.note.text())
+    # the summary is live: pattern add / removal, class edits and
+    # trigger add / removal all show up at once (the old editor only
+    # followed the class field)
+    only = rule_dlg._groups[1].only_list
+    only.add_pattern('scratch')
+    only.takeItem(0)                    # drops "opencode"
+    check('summary follows pattern adds and removals',
+          'scratch' in rule_dlg.summary.text()
+          and 'opencode' not in rule_dlg.summary.text())
+    only.clear()
+    only.add_pattern('opencode')        # restore the original trigger
+    rule_dlg._groups[0].class_edit.setText('vscodium')
+    check('summary follows class edits',
+          '• vscodium' in rule_dlg.summary.text())
+    rule_dlg._groups[0].class_edit.setText('code')
+    extra = rule_dlg._append_group(MappingRule('firefox'))
+    check('a new trigger shows up in the summary at once',
+          '• firefox' in rule_dlg.summary.text())
+    rule_dlg._remove_group(extra)
+    check('a removed trigger leaves the summary',
+          'firefox' not in rule_dlg.summary.text())
+    # a trigger with patterns but no class blocks the save…
+    rule_dlg._append_group(MappingRule('', title_matches=['orphan']))
     rule_dlg._save()
+    check('a trigger with patterns but no class blocks the save',
+          stub.saved is None and 'no window class' in rule_dlg.note.text())
+    # …while an untouched "Add trigger" slot is simply skipped
+    rule_dlg._remove_group(rule_dlg._groups[-1])
+    check('removing a trigger renumbers the rest',
+          len(rule_dlg._groups) == 2
+          and rule_dlg._groups[-1].title() == 'Trigger 2')
+    rule_dlg._append_group(MappingRule(''))
+    rule_dlg._save()
+    check('a blank trigger slot is skipped; every real trigger is saved',
+          stub.saved is not None
+          and [r.to_json() for r in stub.saved]
+          == [{'class': 'code'},
+              {'class': 'org.kde.konsole', 'title_matches': ['opencode']}])
     rule_dlg.deleteLater()
+
+    # "Add trigger…" without a desktop backend yields a blank slot
+    blind = _StubCtrl([])
+    blind.request_raw_windows = lambda cb: cb([])
+    blind_dlg = _RuleDlg(blind, 'Meditation')
+    blind_dlg._add_trigger()
+    check('add trigger with no window list falls back to a blank trigger',
+          len(blind_dlg._groups) == 2
+          and blind_dlg._groups[-1].is_blank()
+          and 'by hand' in blind_dlg.note.text())
+    blind_dlg.deleteLater()
+
+    # no triggers left on OK == removing the mapping
+    empty_stub = _StubCtrl([MappingRule('code')])
+    empty_dlg = _RuleDlg(empty_stub, 'Meditation')
+    empty_dlg._remove_group(empty_dlg._groups[0])
+    check('summary says so once every trigger is removed',
+          not empty_dlg._groups and 'No triggers' in empty_dlg.summary.text())
+    empty_dlg._save()
+    check('saving with no triggers left clears the mapping',
+          empty_stub.cleared)
+    empty_dlg.deleteLater()
 
     import pc_history_dialog as pcd
     hist_dlg = pcd.PcHistoryDialog()

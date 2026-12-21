@@ -13,7 +13,10 @@ itself whenever you TYPE in that app, and stops when you
     window, so you're clearly not doing that habit right now).
 
 Nothing is hardcoded: any habit can be paired with any window class,
-the pairs live in ~/.config/pc_bubble_widget/auto_detect.json.
+the pairs live in ~/.config/pc_bubble_widget/auto_detect.json. A
+habit may carry SEVERAL triggers (a konsole AND an editor project,
+each with its own title rules) — the timer runs while you type in a
+window that matches ANY of them.
 
 Backends (probed in this order, silent no-op when none fits):
   * KDE/Wayland: a tiny KWin script (loaded via DBus, same trick as
@@ -744,9 +747,11 @@ class _X11Backend(QObject):
 
 class MappingRule:
     """
-    One habit's auto-detect trigger. The window CLASS is the base match
-    (as before); optional title-substring refinements sharpen it so the
-    same app can drive different habits:
+    ONE trigger of a habit's auto-detect mapping — a habit may hold
+    several (see AutoDetectController), and ANY of them matching the
+    active window runs the timer. The window CLASS is the base match;
+    optional title-substring refinements sharpen it so the same app
+    can drive different habits:
 
       title_matches     ONLY windows whose caption contains one of these
                         trigger the habit ("Writing" only for the one
@@ -814,12 +819,42 @@ class MappingRule:
         return self.describe()
 
 
+def rules_from_json(raw):
+    """
+    A habit's trigger list from the config file — reads every form the
+    file has ever held:
+
+      "code"                      legacy: a bare window class
+      {"class": "code", ...}      one rule dict
+      [{"class": "code", ...}]    current: several triggers
+
+    Rules without a window class are dropped; an empty list means the
+    habit has no triggers at all.
+    """
+    items = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+    rules = []
+    for item in items:
+        rule = MappingRule.from_json(item)
+        if rule.window_class:
+            rules.append(rule)
+    return rules
+
+
+def rules_to_json(rules):
+    """The config form of a habit's trigger list — always a JSON list."""
+    return [rule.to_json() for rule in (rules or [])
+            if isinstance(rule, MappingRule)]
+
+
 # ── controller: mappings, persistence, the start/stop state machine ───────
 
 class AutoDetectController(QObject):
     """
-    Owns the habit → window-class mappings and decides every second
-    whether each mapped habit's timer should run:
+    Owns every habit's trigger list — a non-empty list of MappingRule
+    (window class + optional title refinements) per habit — and decides
+    every second whether each mapped habit's timer should run. ANY of a
+    habit's rules matching the active window counts as "focused", so
+    one habit can follow the same work across several programs:
 
       run  ⇔  target window is the ACTIVE window (not minimized)
                AND a KEYSTROKE landed INSIDE it after it became
@@ -858,7 +893,7 @@ class AutoDetectController(QObject):
         self._on_stop = on_stop
         self._on_info = on_info
         self._habits = habits_provider or (lambda: set())
-        self._mappings = {}          # habit -> MappingRule
+        self._mappings = {}          # habit -> [MappingRule, ...] (non-empty)
         self._idle_seconds = IDLE_SECONDS_DEFAULT
         self._countdown_seconds = COUNTDOWN_SECONDS_DEFAULT
         self._auto_started = set()   # habits whose timer WE started
@@ -925,7 +960,11 @@ class AutoDetectController(QObject):
     # ── mappings / persistence ───────────────────────────────────────────
 
     def mapping_for(self, habit):
-        """The habit's MappingRule, or None when it has none."""
+        """
+        The habit's triggers — a non-empty list of MappingRule, ANY of
+        which matching the active window runs the timer — or None when
+        the habit has none.
+        """
         return self._mappings.get(habit)
 
     def auto_enabled(self, habit):
@@ -981,10 +1020,21 @@ class AutoDetectController(QObject):
                 self._auto_started.add(habit)
                 self._auto_stopped_at.pop(habit, None)
 
-    def mapping_class_for(self, habit):
-        """Just the mapped window class ('' when unmapped) — picker helper."""
-        rule = self._mappings.get(habit)
-        return rule.window_class if rule is not None else ''
+    def mapped_classes(self, habit):
+        """
+        Casefolded window classes of the habit's triggers — the quick
+        picker ticks every entry the habit already reacts to.
+        """
+        return {rule.window_class.casefold()
+                for rule in self._mappings.get(habit) or []
+                if rule.window_class}
+
+    def matched_rule(self, habit):
+        """
+        The habit's rule that matches the active window RIGHT NOW — the
+        trigger that started (or keeps running) its timer — or None.
+        """
+        return self._active_match(self._mappings.get(habit) or [])
 
     def active_window(self):
         """(class, caption) of the window currently active — rule tester."""
@@ -1015,10 +1065,27 @@ class AutoDetectController(QObject):
         self.set_rule(habit, MappingRule(window_class))
 
     def set_rule(self, habit, rule):
-        """Installs a full MappingRule (class + title refinements)."""
+        """
+        Replaces ALL of the habit's triggers with this single rule (the
+        quick picker's path for a habit that has none yet); invalid
+        input changes nothing.
+        """
         if not isinstance(rule, MappingRule) or not rule.window_class:
             return
-        self._mappings[habit] = rule
+        self.set_rules(habit, [rule])
+
+    def set_rules(self, habit, rules):
+        """
+        Installs the habit's full trigger list — every rule that has a
+        window class, in order. A habit left without a single valid
+        rule is simply unmapped.
+        """
+        valid = [rule for rule in (rules or [])
+                 if isinstance(rule, MappingRule) and rule.window_class]
+        if not valid:
+            self.clear_mapping(habit)
+            return
+        self._mappings[habit] = valid
         self._suppress.pop(habit, None)
         self._auto_disabled.discard(habit)   # a fresh mapping starts armed
         self._save_config()
@@ -1035,10 +1102,14 @@ class AutoDetectController(QObject):
         try:
             with open(CONFIG_FILE) as f:
                 data = json.load(f)
-            self._mappings = {
-                str(h): MappingRule.from_json(raw)
-                for h, raw in (data.get('mappings') or {}).items()
-                if MappingRule.from_json(raw).window_class}
+            # every historical form loads: "class" string, single rule
+            # dict, or the current list of rule dicts
+            loaded = {}
+            for habit, raw in (data.get('mappings') or {}).items():
+                rules = rules_from_json(raw)
+                if rules:
+                    loaded[str(habit)] = rules
+            self._mappings = loaded
             idle = data.get('idle_seconds')
             if isinstance(idle, (int, float)) and idle > 0:
                 self._idle_seconds = int(idle)
@@ -1060,8 +1131,8 @@ class AutoDetectController(QObject):
                 json.dump({'idle_seconds': self._idle_seconds,
                            'countdown_seconds': self._countdown_seconds,
                            'auto_disabled': sorted(self._auto_disabled),
-                           'mappings': {h: r.to_json()
-                                        for h, r in self._mappings.items()}},
+                           'mappings': {h: rules_to_json(rules)
+                                        for h, rules in self._mappings.items()}},
                       f, indent=1)
             os.replace(CONFIG_FILE + '.tmp', CONFIG_FILE)
         except OSError:
@@ -1141,6 +1212,24 @@ class AutoDetectController(QObject):
 
     # ── the state machine ────────────────────────────────────────────────
 
+    def _active_match(self, rules):
+        """
+        The first of `rules` that matches the active window right now
+        (focused and not minimized), or None. The one place that turns
+        a window into "this habit is being worked on", shared by the
+        tick loop and the start flash's trigger label.
+        """
+        if self._backend is None:
+            return None
+        cls = (self._backend.active_class or '').casefold()
+        if not cls or self._backend.active_minimized:
+            return None
+        caption = getattr(self._backend, 'active_caption', '') or ''
+        for rule in rules:
+            if rule.matches(cls, caption):
+                return rule
+        return None
+
     def _tick(self):
         now = time.monotonic()
         if now - self._last_alive_log >= 300.0:
@@ -1160,8 +1249,6 @@ class AutoDetectController(QObject):
                           len(self._mappings)))
         if not self._mappings or self._backend is None:
             return
-        cls = (self._backend.active_class or '').casefold()
-        focused_ok = bool(cls) and not self._backend.active_minimized
         user_active = (self._input.idle_seconds() <= self._idle_seconds
                        if self._input.available else True)
         # a KEYBOARD press must land INSIDE the focused window, AFTER
@@ -1177,11 +1264,14 @@ class AutoDetectController(QObject):
             self._input.last_key > self._backend.focus.changed_at
             if self._input.available else True)
         known = self._habits()
-        caption = getattr(self._backend, 'active_caption', '') or ''
-        for habit, mapped in list(self._mappings.items()):
+        for habit, rules in list(self._mappings.items()):
             if habit not in known or habit in self._auto_disabled:
                 continue
-            focused = focused_ok and mapped.matches(cls, caption)
+            # ANY of the habit's triggers matching the focused window
+            # counts: switching straight from one trigger window to
+            # another (terminal → editor project) keeps the same
+            # session running, only a window no rule covers stops it
+            focused = self._active_match(rules) is not None
             if habit in self._suppress:
                 stop_at, focus_at = self._suppress[habit]
                 if (not focused
@@ -1243,7 +1333,7 @@ def open_window_picker(controller, habit_name, on_chosen, pos=None):
         head = menu.addAction('Auto-detect for {}'.format(habit_name))
         head.setEnabled(False)
         menu.addSeparator()
-        current = controller.mapping_class_for(habit_name).casefold()
+        current = controller.mapped_classes(habit_name)
         if not windows:
             na = menu.addAction('(no windows could be listed)')
             na.setEnabled(False)
@@ -1251,7 +1341,7 @@ def open_window_picker(controller, habit_name, on_chosen, pos=None):
             for cls, count, sample in windows:
                 label = cls + (' — {} windows'.format(count)
                                if count > 1 else '')
-                if cls.casefold() == current:
+                if cls.casefold() in current:
                     label = '✓ ' + label
                 act = menu.addAction(label)
                 if sample:

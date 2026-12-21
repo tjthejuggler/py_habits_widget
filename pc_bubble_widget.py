@@ -2292,8 +2292,10 @@ class PcBubbleApp:
         # the SAME session
         self.bubble.cancel_pending_stop(habit)
         if self.bubble.start_timer(habit):
-            cls = self.auto.mapping_for(habit)
-            FlashLabel('{} ▶ auto ({})'.format(habit, cls or 'window'),
+            # the trigger that fired (any of the habit's rules may
+            # have matched the active window)
+            rule = self.auto.matched_rule(habit)
+            FlashLabel('{} ▶ auto ({})'.format(habit, rule or 'window'),
                        self.bubble)
 
     def _auto_stopped(self, habit: str):
@@ -2437,14 +2439,18 @@ class PcBubbleApp:
         act.triggered.connect(
             lambda: bubble.cancel_timer(sq.habit_name))
 
-        # window auto-detect: pair this habit with an open window type
+        # window auto-detect: this habit's triggers — the timer runs
+        # while typing in a window matching ANY of them
         menu.addSeparator()
-        mapping = self.auto.mapping_for(sq.habit_name)
-        if mapping:
-            cur = menu.addAction('Auto-detect: {}'.format(mapping))
+        rules = self.auto.mapping_for(sq.habit_name)
+        if rules:
+            cur = menu.addAction('Auto-detect triggers (any one):')
             cur.setIcon(menu_icon('binocular.png', 'crosshairs'))
             cur.setEnabled(False)
-            edit = menu.addAction('Edit trigger (titles, exceptions)…')
+            for rule in rules:
+                item = menu.addAction('• {}'.format(rule))
+                item.setEnabled(False)
+            edit = menu.addAction('Edit triggers…')
             edit.setIcon(menu_icon('pencil1.png', 'document-edit'))
             edit.triggered.connect(
                 lambda: self.edit_auto_rule(sq.habit_name))
@@ -2458,7 +2464,7 @@ class PcBubbleApp:
             pick.triggered.connect(lambda: open_window_picker(
                 self.auto, sq.habit_name,
                 lambda cls: self._set_auto_mapping(sq.habit_name, cls)))
-            edit = menu.addAction('Edit trigger (titles, exceptions)…')
+            edit = menu.addAction('Edit triggers…')
             edit.setIcon(menu_icon('pencil1.png', 'document-edit'))
             edit.triggered.connect(
                 lambda: self.edit_auto_rule(sq.habit_name))
@@ -2504,10 +2510,12 @@ class PcBubbleApp:
 
     def edit_auto_rule(self, habit_name: str):
         """
-        Square menu "Edit trigger…": the full rule editor — window
-        class plus only-when / except-when title patterns, so e.g. a
-        writing VSCode project can be the sole trigger for one habit
-        and an exception for another.
+        Square menu "Edit triggers…": the full trigger editor — any
+        number of triggers per habit, each a window class plus its own
+        only-when / except-when title patterns, so e.g. a writing
+        VSCode project can be the sole trigger for one habit and an
+        exception on another's `code` rule, and one habit can follow
+        the same work across a terminal AND an editor window.
         """
         PcAutoDetectDialog(self.auto, habit_name, self.bubble).exec_()
         self.bubble.refresh_auto_states()
