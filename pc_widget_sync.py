@@ -157,6 +157,9 @@ def load_config() -> Optional[List[Dict]]:
         div = raw.get('divider')
         inv = raw.get('inverted_binary')
         nop = raw.get('no_points')
+        mf = raw.get('minutes_fallback')
+        sf = raw.get('secondary_fallback')
+        dis = raw.get('disabled')
         habits.append({
             'name': name,
             'icon': icon if isinstance(icon, str) and icon else None,
@@ -165,6 +168,12 @@ def load_config() -> Optional[List[Dict]]:
                                and div >= 1) else None,
             'inverted_binary': inv if isinstance(inv, bool) else None,
             'no_points': nop if isinstance(nop, bool) else None,
+            # remaining effective-points inputs (newer apps): the minutes
+            # fallback mode, the legacy secondary fallback flag, disabled
+            'minutes_fallback': (mf if isinstance(mf, str) and mf in
+                                 ('sessions', 'value2', 'none') else None),
+            'secondary_fallback': sf if isinstance(sf, bool) else None,
+            'disabled': dis if isinstance(dis, bool) else None,
         })
     return habits
 
@@ -203,6 +212,18 @@ def append_event(
         return None
     event_id = root.get('id')
     return event_id if isinstance(event_id, str) and event_id else None
+
+
+def load_today() -> Optional[dict]:
+    """
+    Today's raw slot values the phone last pushed to the bridge
+    (POST pc_widget/today): {"version", "date": "YYYY-MM-DD",
+    "updated_at", "values": {slot: number}} for the widget's habits and
+    their minutes:/secondary_value* slots. The square colours and today's
+    tooltip numbers come from here — the bridge-only replacement for the
+    Syncthing-synced habitsdb. Returns None when the bridge is unreachable.
+    """
+    return _request('GET', 'pc_widget/today')
 
 
 def load_config_full() -> Optional[dict]:

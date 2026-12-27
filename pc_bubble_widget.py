@@ -34,6 +34,15 @@ import html
 import time
 from datetime import datetime, timedelta
 
+# The mouse-avoid (flee/spread) behaviour needs global cursor polling,
+# which only works under the xcb platform plugin (XWayland). A bare launch
+# on a Wayland session (e.g. the autostart .desktop entry) otherwise comes
+# up as a native Wayland client where QCursor.pos() freezes outside our
+# windows and _can_poll_cursor is False — no flee. Apply only when nothing
+# forced a platform already and XWayland is actually available (DISPLAY set).
+if not os.environ.get("QT_QPA_PLATFORM") and os.environ.get("DISPLAY"):
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+
 from PyQt5.QtCore import (Qt, QTimer, QPoint, QPointF, QRect, QRectF,
                           QDateTime, QUrl)
 from PyQt5.QtNetwork import QLocalSocket, QLocalServer
@@ -46,7 +55,7 @@ from PyQt5.QtWidgets import (
 )
 
 from pc_widget_sync import (
-    load_config, append_event, pending_events,
+    load_config, load_today, append_event, pending_events,
 )
 from pc_widget_stats import HabitStats, habit_style
 from auto_detect import AutoDetectController, open_window_picker
@@ -924,6 +933,18 @@ class BubbleWidget(QWidget):
 
     def _poll_config(self):
         self._apply_config(load_config())
+        self._poll_today()
+
+    def _poll_today(self):
+        """
+        Pulls the phone's bridge-pushed snapshot of today's values — the
+        squares' tier colours and today's tooltip numbers. None (bridge
+        unreachable) keeps the last snapshot.
+        """
+        self.stats.set_today_snapshot(load_today())
+        for sq in self.squares:
+            sq.update()
+        self.update()
 
     # ── ring layout: tuck / rest / spread ───────────────────────────────
 
@@ -1495,6 +1516,11 @@ class BubbleWidget(QWidget):
             sq.pending = by_habit.get(sq.habit_name, 0)
             sq.update()
         self._apply_pending_badges()
+        if any(n > by_habit.get(h, 0) for h, n in was_pending.items()):
+            # the phone just applied our events. It pushes its snapshot
+            # of today's values right AFTER acking, so look again a few
+            # seconds on (the 20 s config poll is the backstop).
+            QTimer.singleShot(4000, self._poll_today)
         # fast follow-up while anything is queued (the phone long-polls,
         # so acks land within ~a second); relax when the queue is empty.
         # start() rather than setInterval(): the new interval's countdown

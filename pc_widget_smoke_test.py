@@ -146,10 +146,28 @@ def main() -> int:
     habits = sync.load_config()
     check('config parsed + validated', habits == [
         {'name': 'Meditation', 'icon': 'lotus', 'minutes_primary': True,
-         'divider': 30, 'inverted_binary': False, 'no_points': False},
+         'divider': 30, 'inverted_binary': False, 'no_points': False,
+         'minutes_fallback': None, 'secondary_fallback': None,
+         'disabled': None},
         {'name': 'Reading', 'icon': None, 'minutes_primary': False,
-         'divider': None, 'inverted_binary': False, 'no_points': False},
+         'divider': None, 'inverted_binary': False, 'no_points': False,
+         'minutes_fallback': None, 'secondary_fallback': None,
+         'disabled': None},
     ])
+    # newer apps also send the remaining effective-points inputs
+    STATE['config']['habits'][0].update(
+        minutes_fallback='value2', secondary_fallback=True, disabled=False)
+    STATE['config']['habits'][1].update(minutes_fallback='bogus')
+    probe = sync.load_config()
+    check('config effective-points extras pass through',
+          probe[0]['minutes_fallback'] == 'value2'
+          and probe[0]['secondary_fallback'] is True
+          and probe[0]['disabled'] is False
+          and probe[1]['minutes_fallback'] is None)
+    STATE['config']['habits'][0].pop('minutes_fallback')
+    STATE['config']['habits'][0].pop('secondary_fallback')
+    STATE['config']['habits'][0].pop('disabled')
+    STATE['config']['habits'][1].pop('minutes_fallback')
     # True flags pass through untouched — probed here so the live widget
     # fixture stays scoring-neutral (Reading keeps earning its 2 pts)
     STATE['config']['habits'][1].update(inverted_binary=True, no_points=True)

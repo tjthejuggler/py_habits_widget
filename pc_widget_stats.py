@@ -12,6 +12,13 @@ Counts are reported the way the PHONE shows them — "effective points"
 count (or its minutes:<habit> slot, for minutes-primary habits) divided
 by the habit's divider. Raw minutes are never summed into the totals.
 
+TODAY'S SQUARE COLOURS come from the bridge, not Syncthing: the phone
+pushes today's raw slot values for the widget's habits (pc_widget_sync
+.load_today) and set_today_snapshot() overlays them onto the db view when
+the snapshot is at least as new as the habitsdb copy. The Syncthing file
+then only supplies history (week/month averages) and habits the phone
+hasn't pushed.
+
 Qt-free and side-effect-light so it stays smoke-testable. All errors
 simply yield empty stats (tooltips fall back to bare names).
 """
@@ -19,7 +26,7 @@ simply yield empty stats (tooltips fall back to bare names).
 import glob
 import json
 import os
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 DEFAULT_DB_PATH = '~/habitsdb/habitsdb.txt'
 WINDOW_DAYS = 30   # day totals kept for the month average
@@ -117,7 +124,8 @@ class HabitStats:
         # effective-points inputs (see set_point_config / _point_sources)
         self._cfg_dividers = {}  # habit -> divider from the bridge config
         self._cfg_minutes = set()  # habits flagged minutes_primary in config
-        self._cfg_flags = {}     # habit -> {'inverted','nopoints'} bool|None
+        self._cfg_flags = {}     # habit -> {'inverted','nopoints', ...} bool|None
+        self._today = None       # bridge snapshot: {'date','updated_at','values'}
         self._src_sig = None      # (overrides, backup) change signature
         self._src = {}            # merged backup/override point config
 
@@ -128,18 +136,15 @@ class HabitStats:
         try:
             mtime = os.path.getmtime(self._path)
         except OSError:
-            self._mtime = None
-            self._today_key = None
-            self._habit_today = {}
-            self._day_totals = {}
-            self._slot_days = {}
-            return
+            mtime = None   # no db copy: today still comes from the bridge
         today_key = date.today().isoformat()
         if mtime == self._mtime and today_key == self._today_key:
             return
         self._mtime = mtime
         self._today_key = today_key
         try:
+            if mtime is None:
+                raise OSError('no habitsdb copy')
             with open(self._path, 'r', encoding='utf-8') as f:
                 db = json.load(f)
         except (OSError, ValueError):
@@ -148,6 +153,11 @@ class HabitStats:
             db = {}
         window = {(date.today() - timedelta(days=i)).isoformat()
                   for i in range(WINDOW_DAYS)}
+        # bridge snapshot first: today's values for the widget's habits
+        # come from the phone itself; the db only fills what it lacks
+        overlay = {}
+        if self._snapshot_applies(mtime):
+            overlay = self._today['values']
         slot_days = {}
         for name, entries in db.items():
             if not isinstance(entries, dict):
@@ -160,6 +170,8 @@ class HabitStats:
                     days[dkey] = days.get(dkey, 0) + int(val)
             if days:
                 slot_days[name] = days
+        for name, val in overlay.items():
+            slot_days.setdefault(name, {})[today_key] = val
         self._slot_days = slot_days
         self._habit_today = {n: d.get(today_key, 0)
                              for n, d in slot_days.items()}
@@ -228,14 +240,67 @@ class HabitStats:
                 dividers[name] = d
             inv = h.get('inverted_binary')
             nop = h.get('no_points')
+            mf = h.get('minutes_fallback')
+            mf = mf if isinstance(mf, str) and mf in (
+                'sessions', 'value2', 'none') else None
+            sf = h.get('secondary_fallback')
+            dis = h.get('disabled')
             flags[name] = {
                 'inverted': inv if isinstance(inv, bool) else None,
                 'nopoints': nop if isinstance(nop, bool) else None,
+                'mf': mf,
+                'secfb': sf if isinstance(sf, bool) else None,
+                'disabled': dis if isinstance(dis, bool) else None,
             }
         self._cfg_dividers = dividers
         self._cfg_minutes = minutes
         self._cfg_flags = flags
         self._mtime = None   # force a re-read so totals recompute
+
+    def set_today_snapshot(self, snapshot):
+        """
+        Feeds the phone's bridge-pushed snapshot of today's raw slot
+        values ({'date', 'updated_at', 'values'}; None when the bridge is
+        unreachable keeps the last one). It is applied in refresh() only
+        while its date is today and it is not older than the habitsdb
+        copy — a newer db (should Syncthing work) knows at least as much.
+        """
+        if not isinstance(snapshot, dict):
+            return
+        values = snapshot.get('values')
+        if not isinstance(values, dict):
+            values = {}
+        when = snapshot.get('updated_at')
+        if not isinstance(when, str):
+            when = ''
+        clean = {k: v for k, v in values.items()
+                 if isinstance(k, str) and k and not isinstance(v, bool)
+                 and isinstance(v, (int, float))}
+        date = snapshot.get('date') if isinstance(
+            snapshot.get('date'), str) else ''
+        new = {'date': date, 'updated_at': when, 'values': clean}
+        if new != self._today:
+            self._today = new
+            self._mtime = None   # force a re-read so today recomputes
+
+    def _snapshot_applies(self, db_mtime) -> bool:
+        """
+        The bridge snapshot of today's values is used when it is for
+        today and not older than the habitsdb file (the file's mtime is
+        the phone's write time, preserved by syncthing; updated_at is the
+        bridge's — both machines are NTP-synced, so the comparison only
+        needs to be right to within the skew).
+        """
+        snap = self._today
+        if not snap or snap['date'] != date.today().isoformat():
+            return False
+        if db_mtime is None or not snap['updated_at']:
+            return True
+        try:
+            snap_t = datetime.fromisoformat(snap['updated_at']).timestamp()
+        except ValueError:
+            return True
+        return snap_t >= db_mtime
 
     def _point_sources(self):
         """
@@ -343,7 +408,10 @@ class HabitStats:
         nopoints = cfg.get('nopoints')
         if nopoints is None:
             nopoints = name in src['nopoints']
-        if nopoints or name in src['disabled']:
+        disabled = cfg.get('disabled')
+        if disabled is None:
+            disabled = name in src['disabled']
+        if nopoints or disabled:
             return 0   # tracked, but never part of the point totals
         inverted = cfg.get('inverted')
         if inverted is None:
@@ -361,14 +429,15 @@ class HabitStats:
 
         if mp:
             minutes = slot('minutes:')
-            fb = src['mp_fallbacks'].get(name, 'sessions')
+            fb = cfg.get('mf') or src['mp_fallbacks'].get(name, 'sessions')
             if fb == 'none':
                 return apply_divider(minutes, divider)
             if fb == 'value2':
                 return self._with_fallback(minutes, divider,
                                            slot('secondary_value2:'))
             return self._with_fallback(minutes, divider, raw)  # sessions
-        if name in src['sec_fallback']:
+        secfb = cfg.get('secfb')
+        if (name in src['sec_fallback']) if secfb is None else secfb:
             # legacy generic secondary slot when the habit uses it or has
             # data there, otherwise the first-class minutes slot
             key = 'secondary_value:'

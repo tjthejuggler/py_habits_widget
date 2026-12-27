@@ -2,6 +2,25 @@
 
 A PyQt5 desktop widget for the **Tail Habit Tracker**, mirroring the Android app's `HabitGridScreen` layout.
 
+> **2026-12-24 — Square colours come from the Tail Bridge, not Syncthing.**
+> The bubble painted each square from the Syncthing-synced
+> `~/habitsdb/habitsdb.txt`. When Syncthing on the phone stopped (it did
+> not come back after a reboot on 2026-12-22), PC sessions still reached
+> the phone and were acked, but the squares stayed red for days. The phone
+> now pushes what the squares need over the bridge itself:
+> `POST /api/v1/pc_widget/today` carries today's raw values of the widget
+> habits and their `minutes:` / `secondary_value*` slots (sent right after
+> the bubble service applies PC events, and every 5 min otherwise), and
+> the config push carries the last inputs the PC used to dig out of
+> Syncthing backups (`minutes_fallback`, `secondary_fallback`,
+> `disabled`). The widget polls the snapshot with the config poll (20 s)
+> and a few seconds after an ack; `HabitStats` overlays it onto today's
+> values when it is for today and not older than the habitsdb copy.
+> `habitsdb.txt` now only supplies history (week/month averages) and
+> habits the phone has not pushed. Requires the updated Tail app on the
+> phone and bridge_server.py restarted; an older phone app leaves the
+> Syncthing behaviour in place.
+
 > **2026-09-13 — Tail bridge crash-loop fixed (widget was fine).** The tail
 > bubble widget went dark because nothing was listening on `127.0.0.1:8001`:
 > `tailscale serve` makes root `tailscaled` bind ports 8000/8001 on the
